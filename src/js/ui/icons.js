@@ -1,78 +1,108 @@
-import { dom } from '../dom'
-
 import {
-  createElement,
-  createIcons,
   AlertCircle,
   ArrowUpDown,
   Braces,
   BrushCleaning,
-  ChartSpline,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Circle,
+  Code,
   Copy,
+  CopyPlus,
   CornerDownRight,
+  createElement,
+  createIcons,
+  Dot,
   Download,
+  Ellipsis,
   EllipsisVertical,
   Eraser,
   Info,
+  LayoutList,
   ListRestart,
+  Monitor,
+  Moon,
   Palette,
   PanelLeft,
   PanelLeftClose,
+  Pencil,
   Plus,
   Printer,
   RefreshCcw,
   RotateCcw,
-  Scaling,
+  Save,
+  Search,
   Settings,
-  Trash,
-  Monitor,
+  SquareDimensions,
   Sun,
-  Moon
+  Trash2,
+  Upload,
+  X
 } from 'lucide'
+import UIkit from 'uikit'
+
+import { dom } from '../dom.js'
 
 const icons = {
   AlertCircle,
   ArrowUpDown,
   Braces,
   BrushCleaning,
-  ChartSpline,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Circle,
+  Code,
   Copy,
+  CopyPlus,
   CornerDownRight,
+  Dot,
   Download,
+  Ellipsis,
   EllipsisVertical,
   Eraser,
   Info,
+  LayoutList,
   ListRestart,
+  Monitor,
+  Moon,
   Palette,
   PanelLeft,
   PanelLeftClose,
+  Pencil,
   Plus,
   Printer,
   RefreshCcw,
   RotateCcw,
-  Scaling,
+  Save,
+  Search,
   Settings,
-  Trash,
-  Monitor,
+  SquareDimensions,
   Sun,
-  Moon
+  Trash2,
+  Upload,
+  X
 }
 
-/**
- * Cache app icons in dom object.
- */
-function cacheIcons() {
-  Object.entries(icons).forEach(([name, icon]) => {
-    dom.icons[name] = createElement(icon).outerHTML
-  })
-}
+const iconCache = {}
+
+dom.icons = new Proxy(iconCache, {
+  get(target, prop) {
+    if (typeof prop === 'string' && !(prop in target) && prop in icons) {
+      target[prop] = createElement(icons[prop]).outerHTML
+    }
+
+    return target[prop]
+  }
+})
 
 /**
  * Generate app icons.
  */
 export const generateIcons = () => {
   createIcons({ icons })
-  cacheIcons()
+  UIkit.icon.add('close-icon', dom.icons.X)
 }

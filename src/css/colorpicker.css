@@ -9,44 +9,39 @@ input.clr-color {
 
 .clr-picker {
   border-radius: 3px;
-  width: 160px;
+  width: var(--clr-picker-width);
 }
 
 .clr-gradient {
   margin-bottom: 10px;
-  height: 80px;
+  height: 90px;
 }
 
-.clr-hue,
-.clr-alpha {
+.clr-hue {
   margin: 5px 15px;
   width: calc(100% - 30px);
 }
 
 .clr-preview {
   margin: 10px auto 10px 10px;
-  width: 25px;
-  height: 25px;
+  width: var(--clr-control-height);
+  height: var(--clr-control-height);
 }
 
 input.clr-color {
   margin: 10px auto 10px auto;
-  height: 25px;
-  font-size: 13px;
+  height: var(--clr-control-height);
+  font-size: var(--base-font-size);
   font-family: inherit;
 }
 
 .clr-preview button {
-  border: 1px solid light-dark(#ffffff, #ffffff);
+  border: 1px solid #ffffff;
 }
 
 .clr-field button {
-  width: 20px;
-}
-
-.clr-field button,
-.colorInput {
   border: 1px solid light-dark(#eaeaea, #666666);
+  width: var(--select-height);
 }
 
 .clr-field button:after {
@@ -54,12 +49,21 @@ input.clr-color {
 }
 
 .clr-custom-reset {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  border-radius: 4px;
+  padding: 5px;
   order: 2;
   cursor: pointer;
   margin: auto 10px auto 5px;
 }
 
+.clr-custom-reset:hover {
+  background-color: light-dark(#f4f6f8, #333333);
+}
+
 .clr-custom-reset > svg {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-lg);
+  height: var(--icon-lg);
 }

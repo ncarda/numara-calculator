@@ -1,0 +1,48 @@
+import { debouncedSavePageState } from '../calc/calcManager.js'
+import { escapeHTML, getSafeFilename } from '../core/utils.js'
+import { dom } from '../dom.js'
+import { app } from '../state/appState.js'
+import { isElectron } from '../state/env.js'
+import { store } from '../state/store.js'
+import { hideFloatingPageList, notify } from '../ui/dialogs.js'
+import { newPage } from './pageManager.js'
+
+/**
+ * Exports the currently active page to a `.num` file via the Electron main process.
+ */
+function exportActivePage() {
+  debouncedSavePageState.flush()
+  const pages = store.get('pages') || []
+  const page = pages.find((p) => p.id === app.activePage)
+
+  if (page && page.data) {
+    numara.exportPage(getSafeFilename(page.name), page.data)
+  }
+}
+
+/**
+ * Binds page import/export buttons and IPC listeners in Electron, or removes those buttons in web builds.
+ */
+export function setupPageIo() {
+  if (isElectron) {
+    dom.importPageButton.addEventListener('click', () => numara.importPage())
+    dom.exportPageButton.addEventListener('click', exportActivePage)
+
+    numara.pageImported((data, msg, name) => {
+      newPage(true, name, data)
+      notify(escapeHTML(msg), 'success')
+    })
+
+    numara.importDataError((error) => notify(escapeHTML(String(error)), 'danger'))
+
+    numara.pageExported((msg) => {
+      hideFloatingPageList()
+      notify(escapeHTML(msg), 'success')
+    })
+
+    numara.exportDataError((error) => notify(escapeHTML(String(error)), 'danger'))
+    numara.requestExportPage(exportActivePage)
+  } else {
+    dom.els('#importExportDivider, #importPageButton, #exportPageButton').forEach((el) => el.remove())
+  }
+}

@@ -4,8 +4,16 @@
 }
 
 @media print {
+  html,
+  body,
+  .printArea {
+    color-scheme: light !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+
   .appWrapper,
-  #sideBar,
+  #pageListPanel,
   .uk-open,
   .uk-tooltip,
   .scrollTop {
@@ -18,6 +26,7 @@
 
   .printTitle {
     padding-bottom: 10px;
+    color: #000000 !important;
     font-size: 1.1em;
     font-family: 'Numara';
     text-align: center;
@@ -26,14 +35,18 @@
   .printPage {
     border-collapse: collapse;
     width: 100%;
+    color: #000000 !important;
     font-family: 'Roboto Mono', monospace;
   }
 
   .printPage tr td {
     vertical-align: top;
-    padding-top: 3px;
-    padding-right: 10px;
-    padding-bottom: 3px;
+    padding: 3px 10px 3px 0;
+    color: #000000 !important;
+  }
+
+  .printPage tr td:not(.printAnswerLeft):not(.printAnswerRight) {
+    white-space: pre-wrap;
   }
 
   .printLineNumCol {
@@ -47,10 +60,6 @@
 
   .printAnswerRight {
     text-align: right;
-  }
-
-  .printPage tr td:nth-child(1) {
-    padding-right: 10px;
   }
 
   .printPage tr td:last-child {

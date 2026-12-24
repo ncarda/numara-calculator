@@ -1,61 +1,63 @@
-import { outputContext } from '../ui/contextMenu'
-import { dom } from '../dom'
-import { cm, debouncedCalculate } from '../editor'
-import { app, store, getSystemLocale } from '../appState'
-import { syncPageSaveDebounced } from './sync'
-import { notify } from '../ui/dialogs'
-import {
-  app as coreApp,
-  math as coreMath,
-  formatAnswer as coreFormatAnswer,
-  refreshCurrencyState as coreRefreshCurrencyState
-} from '../core/mathInstance'
-
 import UIkit from 'uikit'
 
-export const math = coreMath
+import { version } from '../../../package.json'
 
-/**
- * Formats a calculation answer for display using application settings.
- * @param {*} answer The raw value to format.
- * @param {boolean} useGrouping Whether to use grouping/thousands separator.
- * @returns {string} The formatted answer string.
- */
-export function formatAnswer(answer, useGrouping) {
-  coreApp.settings = {
-    ...app.settings,
-    systemLocale: getSystemLocale()
-  }
+import { debounce, getSystemLocale } from '../core/utils.js'
+import { dom } from '../dom.js'
+import { registerExcelFunctions } from '../editor/hints.js'
+import { cm } from '../editor/index.js'
+import { app } from '../state/appState.js'
+import { isMobile } from '../state/env.js'
+import { events } from '../state/events.js'
+import { store } from '../state/store.js'
+import { notify } from '../ui/dialogs.js'
+import { getFoldedState, syncOutputHeights, updateLineWidget, updateOutputDOM } from './outputRenderer.js'
 
-  return coreFormatAnswer(answer, useGrouping)
-}
-
-/**
- * Synchronizes currency state with background calculation helper state.
- */
-export function refreshCurrencyState() {
-  coreApp.currencies = app.currencies
-  coreApp.settings = {
-    ...app.settings,
-    systemLocale: getSystemLocale()
-  }
-  coreRefreshCurrencyState()
-}
+const sharedBuffer = typeof SharedArrayBuffer !== 'undefined' ? new SharedArrayBuffer(4) : null
+const sharedArray = sharedBuffer ? new Int32Array(sharedBuffer) : null
 
 let worker = null
 let currentTaskId = 0
+let currentTaskPageId = null
+let currentTaskDocValue = null
 let lastErrorHandles = []
 let lastActivePage = null
 let slowCalcTimeout = null
 let hardCalcTimeout = null
 let lastActiveLineIndex = -1
-let sharedArray = null
 let isCalculating = false
 let isDialogVisible = false
 let lastDialogShowTime = 0
 let autoCloseTimeout = null
 let lastScopeKeysSignature = ''
-let lastCalcStartTime = 0
+let pendingPageSave = null
+let udfValidationRequestId = 0
+const pendingUdfValidations = new Map()
+
+/**
+ * Clears active slow/hard calculation timeout timers.
+ */
+function clearCalcTimeouts() {
+  if (slowCalcTimeout) {
+    clearTimeout(slowCalcTimeout)
+    slowCalcTimeout = null
+  }
+
+  if (hardCalcTimeout) {
+    clearTimeout(hardCalcTimeout)
+    hardCalcTimeout = null
+  }
+}
+
+/**
+ * Clears any scheduled auto-close timer for the timeout dialog.
+ */
+function clearAutoCloseTimeout() {
+  if (autoCloseTimeout) {
+    clearTimeout(autoCloseTimeout)
+    autoCloseTimeout = null
+  }
+}
 
 /**
  * Compares current scope, UDF, and UDU list keys against the last state to check if keys changed.
@@ -65,11 +67,7 @@ let lastCalcStartTime = 0
  * @returns {boolean} True if keys changed, requiring a syntax mode reload.
  */
 function checkScopeKeysChanged(serializedScope, udfList, uduList) {
-  const currentKeys = [
-    ...Object.keys(serializedScope || {}).filter((k) => typeof (serializedScope || {})[k] !== 'function'),
-    ...(udfList || []),
-    ...(uduList || [])
-  ].sort()
+  const currentKeys = [...Object.keys(serializedScope || {}), ...(udfList || []), ...(uduList || [])].sort()
 
   const currentSignature = currentKeys.join(',')
 
@@ -81,7 +79,9 @@ function checkScopeKeysChanged(serializedScope, udfList, uduList) {
   return false
 }
 
-/** Hides the timeout dialog smoothly after a calculation completes or errors. */
+/**
+ * Hides the timeout dialog smoothly after a calculation completes or errors.
+ */
 function hideTimeoutDialogAfterCalc() {
   if (isDialogVisible) {
     isDialogVisible = false
@@ -96,259 +96,85 @@ function hideTimeoutDialogAfterCalc() {
     } else {
       UIkit.modal('#dialogCalcTimeout').hide()
     }
-  } else {
-    UIkit.modal('#dialogCalcTimeout').hide()
   }
 }
 
 /**
- * Lazily spawns or retrieves the background Web Worker for calculation execution.
- * @returns {Worker} The spawned web worker instance.
+ * Resets in-flight calculation flags, timers, and timeout dialog state.
  */
-function getWorker() {
-  if (!worker) {
-    worker = new Worker('js/calc.worker.js')
-
-    // Initialize with current user-defined functions/units
-    worker.postMessage({
-      type: 'initUdfu',
-      payload: {
-        udf: store.get('udf') ?? '',
-        udu: store.get('udu') ?? ''
-      }
-    })
-
-    worker.onmessage = (event) => {
-      const { type, payload } = event.data
-
-      if (type === 'calcResult') {
-        const { taskId, answers, errorLines, serializedScope, udfList, uduList } = payload
-
-        if (taskId !== currentTaskId) return
-
-        isCalculating = false
-
-        if (slowCalcTimeout) {
-          clearTimeout(slowCalcTimeout)
-          slowCalcTimeout = null
-        }
-
-        if (hardCalcTimeout) {
-          clearTimeout(hardCalcTimeout)
-          hardCalcTimeout = null
-        }
-
-        lastActiveLineIndex = -1
-
-        hideTimeoutDialogAfterCalc()
-
-        // Update the main thread's math scope mapping keys to serialized strings
-        const keysChanged = checkScopeKeysChanged(serializedScope, udfList, uduList)
-
-        app.mathScope = new Map(Object.entries(serializedScope))
-        app.udfList = udfList
-        app.uduList = uduList
-
-        applyCalculationResults(answers, errorLines)
-
-        if (keysChanged) {
-          cm.setOption('mode', cm.getOption('mode'))
-        }
-      } else if (type === 'lineStart') {
-        const { lineIndex } = payload
-
-        lastActiveLineIndex = lineIndex
-      } else if (type === 'calcError') {
-        const { taskId } = payload || {}
-
-        if (taskId === currentTaskId) {
-          isCalculating = false
-
-          if (slowCalcTimeout) {
-            clearTimeout(slowCalcTimeout)
-            slowCalcTimeout = null
-          }
-
-          if (hardCalcTimeout) {
-            clearTimeout(hardCalcTimeout)
-            hardCalcTimeout = null
-          }
-
-          lastActiveLineIndex = -1
-
-          hideTimeoutDialogAfterCalc()
-        }
-        console.error('Calculation worker returned error:', payload.error)
-      }
-    }
-  }
-
-  return worker
+function finishCalcState() {
+  isCalculating = false
+  clearCalcTimeouts()
+  lastActiveLineIndex = -1
+  hideTimeoutDialogAfterCalc()
 }
 
 /**
- * Tells the background calculation worker to clear its evaluation cache.
+ * Persists any pending page calculation state (content, folds, and cursor) to local storage.
  */
-export function clearEvaluationCache() {
-  const w = getWorker()
+function savePendingPageState() {
+  if (!pendingPageSave) return
 
-  w.postMessage({ type: 'clearCache' })
-}
+  const { pageId, data, folds, cursor } = pendingPageSave
+  pendingPageSave = null
 
-/**
- * Update the line widget with the answer.
- *
- * @param {number} lineHandle The line handle.
- * @param {string} answer The answer to display.
- * @param {number} lineIndex The absolute 0-based line index.
- * @param {boolean} isFolded Whether the line is currently folded.
- */
-function updateLineWidget(lineHandle, answer, lineIndex, isFolded) {
-  let widget = app.widgetMap.get(lineHandle)
+  const pages = store.get('pages')
+  const page = pages?.find((p) => p.id === pageId)
 
-  if (widget) {
-    let changed = false
+  if (!page) return
 
-    if (widget.node.innerHTML !== answer) {
-      widget.node.innerHTML = answer
-      changed = true
+  const nextCursor = pageId === app.activePage && !app.loadingPage && cm ? cm.getCursor() : cursor
+
+  const foldsEqual =
+    Array.isArray(page.folds) &&
+    page.folds.length === folds.length &&
+    page.folds.every((f, i) => f.from === folds[i].from && f.to === folds[i].to)
+
+  const dataChanged = page.data !== data
+  const cursorChanged = page.cursor?.line !== nextCursor?.line || page.cursor?.ch !== nextCursor?.ch
+
+  if (dataChanged || !foldsEqual || cursorChanged) {
+    page.data = data
+    page.folds = folds
+    page.cursor = nextCursor
+    store.set('pages', pages)
+
+    if (dataChanged) {
+      events.emit('page:contentSaved', page.name, data)
     }
-
-    const newDisplay = isFolded ? 'none' : ''
-
-    if (widget.node.style.display !== newDisplay) {
-      widget.node.style.display = newDisplay
-      changed = true
-    }
-
-    if (changed) {
-      widget.changed()
-    }
-  } else {
-    const node = document.createElement('div')
-
-    node.dataset.index = lineIndex
-    node.innerHTML = answer
-    node.addEventListener('contextmenu', outputContext)
-    node.style.display = isFolded ? 'none' : ''
-
-    widget = cm.addLineWidget(lineHandle, node, { above: false, coverGutter: false, noHScroll: true })
-    widget.node = node
-
-    app.widgetMap.set(lineHandle, widget)
   }
 }
 
-/**
- * Synchronizes the heights of output display items with their corresponding CodeMirror inputs.
- */
-export function syncOutputHeights() {
-  if (app.settings.answerPosition === 'bottom') {
-    const newHeight = dom.el('.CodeMirror-scroll').scrollHeight - 50
-    const currentEl = dom.output.firstElementChild
+const debouncedSavePageState = debounce(savePendingPageState, 300)
 
-    if (!currentEl || currentEl.style.height !== `${newHeight}px`) {
-      dom.output.innerHTML = `<div style="height: ${newHeight}px;"></div>`
-    }
+const baseCancelPageState = debouncedSavePageState.cancel
 
-    if (Math.abs(dom.output.scrollTop - dom.el('.CodeMirror-scroll').scrollTop) > 1) {
-      dom.output.scrollTop = dom.el('.CodeMirror-scroll').scrollTop
-    }
-
-    return
-  }
-
-  const totalLines = cm.lineCount()
-  const foldedLines = new Set()
-
-  if (typeof cm !== 'undefined' && typeof cm.getAllMarks === 'function') {
-    for (const mark of cm.getAllMarks()) {
-      if (mark.__isFold) {
-        const range = mark.find()
-
-        if (range) {
-          for (let i = range.from.line + 1; i <= range.to.line; i++) {
-            foldedLines.add(i)
-          }
-        }
-      }
-    }
-  }
-
-  const visibleChildren = Array.from(cm.display.lineDiv.children)
-  const lineToElementMap = new Map()
-
-  for (const child of visibleChildren) {
-    if (child.firstElementChild) {
-      const lineAttr = child.firstElementChild.getAttribute('data-line')
-
-      if (lineAttr !== null) {
-        lineToElementMap.set(lineAttr, child)
-      }
-    }
-  }
-
-  let visibleIndex = 0
-
-  for (let i = 0; i < totalLines; i++) {
-    const lineHandle = cm.getLineHandle(i)
-    const el = dom.el(`[data-index="${i}"]`)
-
-    if (el) {
-      if (lineHandle.hidden || foldedLines.has(i)) {
-        if (el.style.display !== 'none') {
-          el.style.display = 'none'
-        }
-      } else {
-        const child = lineToElementMap.get(String(i)) || visibleChildren[visibleIndex++]
-        const height = child ? (child.clientHeight ?? 27) : 27
-        const newHeightStr = `${height}px`
-
-        if (el.style.display !== '') {
-          el.style.display = ''
-        }
-
-        if (el.style.height !== newHeightStr) {
-          el.style.height = newHeightStr
-        }
-      }
-    }
-  }
-
-  if (Math.abs(dom.output.scrollTop - dom.el('.CodeMirror-scroll').scrollTop) > 1) {
-    dom.output.scrollTop = dom.el('.CodeMirror-scroll').scrollTop
-  }
+debouncedSavePageState.cancel = function () {
+  pendingPageSave = null
+  baseCancelPageState.call(this)
 }
 
-/**
- * Generate output panel HTML for a list of answers.
- *
- * @param {Array<string>} answers The list of answer HTML strings.
- * @returns {string} The complete outputResults HTML string.
- */
-export function renderAnswersToHTML(answers) {
-  const useRulers = app.settings.rulers
-  const classRuler = useRulers ? 'ruler' : 'noRuler'
-  const outputAnswers = []
+debouncedSavePageState.flush = function () {
+  baseCancelPageState.call(this)
 
-  for (let lineIndex = 0; lineIndex < answers.length; lineIndex++) {
-    const result = answers[lineIndex] || ''
-    let displayResult = result
+  if (app.activePage && !app.loadingPage && typeof cm?.getValue === 'function') {
+    const { folds } = getFoldedState()
 
-    if (app.settings.truncateAnswers && result && result.includes('class="answer"')) {
-      const tooltipText = result.replace(/<[^>]*>/g, '').replace(/"/g, '&quot;')
-
-      displayResult = result.replace('class="answer"', `class="answer" uk-tooltip="title: ${tooltipText}"`)
+    pendingPageSave = {
+      pageId: app.activePage,
+      data: cm.getValue(),
+      folds,
+      cursor: cm.getCursor()
     }
-
-    outputAnswers.push(`<div class="${classRuler}" data-index="${lineIndex}">${displayResult}</div>`)
   }
 
-  return `<div class="outputWrapper">${outputAnswers.join('')}</div>`
+  savePendingPageState()
 }
 
 /**
  * Apply results received asynchronously from the worker to CodeMirror and the DOM.
+ * @param {string[]} answers The list of evaluated answer HTML strings.
+ * @param {number[]} errorLines The 0-based line indices that produced errors.
  */
 function applyCalculationResults(answers, errorLines) {
   const totalLines = cm.lineCount()
@@ -359,116 +185,256 @@ function applyCalculationResults(answers, errorLines) {
     lastErrorHandles = []
   }
 
-  cm.operation(() => {
-    for (const lh of lastErrorHandles) {
-      cm.removeLineClass(lh, 'gutter', CLASS_LINE_ERROR)
-    }
-
-    const currentErrorHandles = []
-
-    for (const lineIdx of errorLines) {
-      if (lineIdx < totalLines) {
-        const lh = cm.getLineHandle(lineIdx)
-
-        if (lh) {
-          cm.addLineClass(lh, 'gutter', CLASS_LINE_ERROR)
-          currentErrorHandles.push(lh)
-        }
+  if (lastErrorHandles.length > 0 || errorLines.length > 0) {
+    cm.operation(() => {
+      for (const lh of lastErrorHandles) {
+        cm.removeLineClass(lh, 'gutter', CLASS_LINE_ERROR)
       }
-    }
 
-    lastErrorHandles = currentErrorHandles
-  })
+      const currentErrorHandles = []
 
-  // Find all folded lines
-  const foldedLines = new Set()
-  if (typeof cm !== 'undefined' && typeof cm.getAllMarks === 'function') {
-    for (const mark of cm.getAllMarks()) {
-      if (mark.__isFold) {
-        const range = mark.find()
+      for (const lineIdx of errorLines) {
+        if (lineIdx < totalLines) {
+          const lh = cm.getLineHandle(lineIdx)
 
-        if (range) {
-          for (let i = range.from.line + 1; i <= range.to.line; i++) {
-            foldedLines.add(i)
+          if (lh) {
+            cm.addLineClass(lh, 'gutter', CLASS_LINE_ERROR)
+            currentErrorHandles.push(lh)
           }
         }
       }
-    }
+
+      lastErrorHandles = currentErrorHandles
+    })
   }
 
+  const { foldedLines, folds } = getFoldedState()
   const hasLineWidget = app.settings.answerPosition === 'bottom'
 
   if (hasLineWidget) {
-    for (let lineIndex = 0; lineIndex < totalLines; lineIndex++) {
-      const lineHandle = cm.getLineHandle(lineIndex)
-      const result = answers[lineIndex] || ''
-      updateLineWidget(lineHandle, result, lineIndex, foldedLines.has(lineIndex))
-    }
-    dom.output.innerHTML = `<div style="height: ${dom.el('.CodeMirror-scroll').scrollHeight - 50}px;"></div>`
-  } else {
-    const outputResults = renderAnswersToHTML(answers)
+    cm.operation(() => {
+      let lineIndex = 0
 
-    if (dom.output.innerHTML !== outputResults) {
-      dom.output.innerHTML = outputResults
-    }
+      cm.eachLine((lineHandle) => {
+        updateLineWidget(lineHandle, answers[lineIndex] || '', lineIndex, foldedLines.has(lineIndex))
+        lineIndex++
+      })
+    })
+  } else {
+    updateOutputDOM(answers)
   }
 
-  syncOutputHeights()
+  syncOutputHeights(true, foldedLines)
+  events.emit('calc:resultsApplied')
 
-  // Update page lists / storage
+  // Update in-memory undo history, answers cache, and queue debounced page persistence
   if (app.activePage) {
-    const pages = store.get('pages')
-    const page = pages.find((page) => page.id === app.activePage)
-
-    const folds = []
-
-    if (typeof cm !== 'undefined' && typeof cm.getAllMarks === 'function') {
-      for (const mark of cm.getAllMarks()) {
-        if (mark.__isFold) {
-          const range = mark.find()
-
-          if (range) {
-            folds.push({ from: range.from.line, to: range.to.line })
-          }
-        }
-      }
+    app.pageHistory.set(app.activePage, cm.getHistory())
+    app.pageAnswers.set(app.activePage, answers)
+    pendingPageSave = {
+      pageId: app.activePage,
+      data: cm.getValue(),
+      folds,
+      cursor: cm.getCursor()
     }
-
-    const cmValue = cm.getValue()
-    const cmHistory = cm.getHistory()
-
-    if (page) {
-      if (
-        page.data !== cmValue ||
-        JSON.stringify(page.history) !== JSON.stringify(cmHistory) ||
-        JSON.stringify(page.folds) !== JSON.stringify(folds) ||
-        JSON.stringify(page.answers) !== JSON.stringify(answers)
-      ) {
-        page.data = cmValue
-        page.history = cmHistory
-        page.folds = folds
-        page.answers = answers
-        store.set('pages', pages)
-        syncPageSaveDebounced(page.name, cmValue)
-      }
-    }
+    debouncedSavePageState()
   }
 }
 
 /**
- * Displays a dialog warning the user that calculation is taking longer than expected.
- * @param {string[]} lines The array of lines being calculated.
+ * Queues a debounced persistence update for the active page's folded sections and cursor without recalculating.
  */
-function showTimeoutDialog(lines) {
-  lastDialogShowTime = Date.now()
-  isDialogVisible = true
+function queueFoldStateSave() {
+  if (!app.activePage || app.loadingPage) return
 
-  if (autoCloseTimeout) {
-    clearTimeout(autoCloseTimeout)
-    autoCloseTimeout = null
+  const { foldedLines, folds } = getFoldedState()
+
+  syncOutputHeights(true, foldedLines)
+  pendingPageSave = {
+    pageId: app.activePage,
+    data: cm.getValue(),
+    folds,
+    cursor: cm.getCursor()
+  }
+  debouncedSavePageState()
+}
+
+function rejectPendingUdfValidations(message) {
+  if (pendingUdfValidations.size === 0) return
+
+  const pending = [...pendingUdfValidations.values()]
+  pendingUdfValidations.clear()
+
+  for (const { timeoutId, reject } of pending) {
+    clearTimeout(timeoutId)
+    reject(new Error(message))
+  }
+}
+
+/**
+ * Lazily spawns or retrieves the background Web Worker for calculation execution.
+ * @returns {Worker} The spawned web worker instance.
+ */
+function getWorker() {
+  if (!worker) {
+    worker = new Worker(`js/calc.worker.js?v=${version}`)
+
+    worker.onmessage = (event) => {
+      const { type, payload } = event.data
+
+      if (type === 'calcResult') {
+        const { taskId, answers, errorLines, serializedScope, scopeProperties, scopeTypes, udfList, uduList } = payload
+
+        if (taskId !== currentTaskId) return
+
+        finishCalcState()
+
+        if (app.activePage !== currentTaskPageId || cm.getValue() !== currentTaskDocValue) return
+
+        // Update the main thread's math scope mapping keys to serialized strings
+        const keysChanged = checkScopeKeysChanged(serializedScope, udfList, uduList)
+
+        app.mathScope = new Map(Object.entries(serializedScope))
+        app.scopeProperties = scopeProperties || {}
+        app.scopeTypes = scopeTypes || {}
+        app.udfList = udfList
+        app.uduList = uduList
+
+        applyCalculationResults(answers, errorLines)
+
+        if (keysChanged) {
+          cm.setOption('mode', cm.getOption('mode'))
+        }
+      } else if (type === 'initFormulajs') {
+        registerExcelFunctions(payload.keys)
+      } else if (type === 'lineStart') {
+        const { taskId, lineIndex } = payload || {}
+
+        if (taskId === currentTaskId) {
+          lastActiveLineIndex = lineIndex
+        }
+      } else if (type === 'calcError') {
+        const { taskId } = payload || {}
+
+        if (taskId === currentTaskId) {
+          finishCalcState()
+        }
+        console.error('Calculation worker returned error:', payload?.error)
+      } else if (type === 'validateUdfResult' || type === 'validateUduResult') {
+        const { requestId, ok, keys, items, error } = payload || {}
+        const pending = pendingUdfValidations.get(requestId)
+
+        if (pending) {
+          pendingUdfValidations.delete(requestId)
+          clearTimeout(pending.timeoutId)
+
+          if (ok) {
+            pending.resolve(type === 'validateUduResult' ? { keys, items } : keys)
+          } else {
+            pending.reject(new Error(error || 'Invalid definition.'))
+          }
+        }
+      }
+    }
+
+    worker.onerror = (error) => {
+      finishCalcState()
+      rejectPendingUdfValidations('Calculation worker failed while validating user-defined functions.')
+      worker = null
+      console.error('Calculation worker error:', error)
+    }
   }
 
-  const stuckLineIndex = sharedArray && sharedArray[0] !== -1 ? sharedArray[0] : lastActiveLineIndex
+  return worker
+}
+
+const PAGE_CALL_REGEX = /\bpage\s*\(/
+
+/**
+ * Triggers asynchronous calculations in the background web worker.
+ */
+function calculate() {
+  debouncedCalculate.cancel()
+
+  const cmValue = cm.getValue()
+  const isEmpty = cmValue === ''
+
+  dom.clearButton.setAttribute('disabled', isEmpty)
+  dom.searchButton.setAttribute('disabled', isEmpty)
+  dom.copyButton.setAttribute('disabled', isEmpty)
+  dom.printButton.setAttribute('disabled', isEmpty)
+
+  if (dom.exportPageButton) {
+    dom.exportPageButton.setAttribute('disabled', isEmpty)
+  }
+
+  const lines = cmValue.split('\n')
+
+  if (sharedArray) {
+    Atomics.store(sharedArray, 0, -1)
+  }
+
+  isCalculating = true
+  clearAutoCloseTimeout()
+
+  currentTaskId++
+  currentTaskPageId = app.activePage
+  currentTaskDocValue = cmValue
+  clearCalcTimeouts()
+
+  const timeoutDuration = (parseInt(app.settings.calcTimeout) || 10) * 1000
+  const slowDuration = Math.min(5000, timeoutDuration / 2)
+
+  slowCalcTimeout = setTimeout(() => {
+    notify('Calculations are running but taking longer than expected...', 'warning')
+  }, slowDuration)
+
+  hardCalcTimeout = setTimeout(() => {
+    showTimeoutDialog()
+  }, timeoutDuration)
+
+  const w = getWorker()
+  const needsPages = PAGE_CALL_REGEX.test(cmValue) || PAGE_CALL_REGEX.test(store.get('udf') ?? '')
+  const allPages = needsPages
+    ? (store.get('pages') ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        data: p.id === app.activePage ? cmValue : p.data
+      }))
+    : []
+
+  w.postMessage({
+    type: 'calculate',
+    payload: {
+      taskId: currentTaskId,
+      activePage: app.activePage,
+      lines,
+      pages: allPages,
+      settings: {
+        ...app.settings,
+        systemLocale: getSystemLocale(app.settings)
+      },
+      currencies: app.currencies,
+      udf: store.get('udf') ?? '',
+      udu: store.get('udu') ?? '',
+      sharedBuffer
+    }
+  })
+}
+
+const debouncedCalculate = debounce(calculate, 100)
+
+/**
+ * Displays a dialog warning the user that calculation is taking longer than expected.
+ */
+function showTimeoutDialog() {
+  lastDialogShowTime = Date.now()
+  isDialogVisible = true
+  clearAutoCloseTimeout()
+
+  const timedOutPageId = currentTaskPageId
+  const sabLine = sharedArray ? Atomics.load(sharedArray, 0) : -1
+  const stuckLineIndex = sabLine !== -1 ? sabLine : lastActiveLineIndex
   const lineNo = stuckLineIndex !== -1 ? stuckLineIndex + 1 : null
 
   const msg = lineNo
@@ -483,16 +449,12 @@ function showTimeoutDialog(lines) {
     UIkit.modal('#dialogCalcTimeout').hide()
 
     isDialogVisible = false
-
-    if (autoCloseTimeout) {
-      clearTimeout(autoCloseTimeout)
-      autoCloseTimeout = null
-    }
+    clearAutoCloseTimeout()
 
     if (isCalculating) {
       const timeoutDuration = (parseInt(app.settings.calcTimeout) || 10) * 1000
 
-      hardCalcTimeout = setTimeout(() => showTimeoutDialog(lines), timeoutDuration)
+      hardCalcTimeout = setTimeout(showTimeoutDialog, timeoutDuration)
     }
   }
 
@@ -500,151 +462,160 @@ function showTimeoutDialog(lines) {
     UIkit.modal('#dialogCalcTimeout').hide()
 
     isDialogVisible = false
-
-    if (autoCloseTimeout) {
-      clearTimeout(autoCloseTimeout)
-      autoCloseTimeout = null
-    }
+    clearAutoCloseTimeout()
+    clearCalcTimeouts()
 
     if (worker) {
       worker.terminate()
       worker = null
+      rejectPendingUdfValidations('Calculation worker was terminated.')
     }
 
     isCalculating = false
 
-    if (stuckLineIndex !== -1 && stuckLineIndex < cm.lineCount()) {
+    if (app.activePage === timedOutPageId && stuckLineIndex !== -1 && stuckLineIndex < cm.lineCount()) {
       const lineText = cm.getLine(stuckLineIndex)
 
       if (lineText !== null && !lineText.trim().startsWith('//') && !lineText.trim().startsWith('#')) {
         cm.replaceRange('// ', { line: stuckLineIndex, ch: 0 })
       }
-
-      if (debouncedCalculate) {
-        debouncedCalculate.flush()
-      } else {
-        calculate()
-      }
     } else {
       notify('Calculations took too long and were cancelled.', 'danger')
     }
+
+    calculate()
   }
 }
 
 /**
- * Triggers asynchronous calculations in the background web worker.
+ * Validates and applies user-defined functions inside the background calculation worker.
+ * @param {string} udfSource Compiled or raw UDF object-body string.
+ * @returns {Promise<string[]>} Resolves with validated UDF key names.
  */
-export function calculate() {
-  if (app.refreshCM) cm.refresh()
+function validateUdfInWorker(udfSource) {
+  const w = getWorker()
+  const requestId = ++udfValidationRequestId
+  const timeoutDuration = Math.max(3000, (parseInt(app.settings.calcTimeout) || 10) * 1000)
 
-  const cmValue = cm.getValue()
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      if (!pendingUdfValidations.has(requestId)) return
 
-  dom.clearButton.setAttribute('disabled', cmValue === '')
-  dom.copyButton.setAttribute('disabled', cmValue === '')
-
-  if (isCalculating) {
-    const elapsed = Date.now() - lastCalcStartTime
-
-    if (elapsed > 1000) {
       if (worker) {
         worker.terminate()
         worker = null
       }
 
-      isCalculating = false
+      finishCalcState()
+      rejectPendingUdfValidations('User-defined function validation timed out.')
+    }, timeoutDuration)
 
-      if (slowCalcTimeout) {
-        clearTimeout(slowCalcTimeout)
-        slowCalcTimeout = null
+    pendingUdfValidations.set(requestId, { resolve, reject, timeoutId })
+    w.postMessage({
+      type: 'validateUdf',
+      payload: {
+        requestId,
+        udf: udfSource
       }
+    })
+  })
+}
 
-      if (hardCalcTimeout) {
-        clearTimeout(hardCalcTimeout)
-        hardCalcTimeout = null
-      }
-
-      if (isDialogVisible) {
-        isDialogVisible = false
-        UIkit.modal('#dialogCalcTimeout').hide()
-      }
-    }
-  }
-
-  const totalLines = cm.lineCount()
-  const lines = []
-
-  for (let i = 0; i < totalLines; i++) {
-    lines.push(cm.getLine(i))
-  }
-
-  if (!app.timedOutLines) {
-    app.timedOutLines = new Map()
-  }
-
-  for (const [idx, text] of app.timedOutLines.entries()) {
-    if (idx >= totalLines || lines[idx] !== text) {
-      app.timedOutLines.delete(idx)
-    }
-  }
-
-  let sharedBuffer = null
-
-  if (typeof SharedArrayBuffer !== 'undefined') {
-    sharedBuffer = new SharedArrayBuffer(4)
-    sharedArray = new Int32Array(sharedBuffer)
-    sharedArray[0] = -1
-  } else {
-    sharedArray = null
-  }
-
-  isCalculating = true
-  lastCalcStartTime = Date.now()
-
-  if (autoCloseTimeout) {
-    clearTimeout(autoCloseTimeout)
-    autoCloseTimeout = null
-  }
-
-  currentTaskId++
-
-  if (slowCalcTimeout) {
-    clearTimeout(slowCalcTimeout)
-    slowCalcTimeout = null
-  }
-
-  if (hardCalcTimeout) {
-    clearTimeout(hardCalcTimeout)
-    hardCalcTimeout = null
-  }
-
-  const timeoutDuration = (parseInt(app.settings.calcTimeout) || 10) * 1000
-  const slowDuration = Math.min(5000, timeoutDuration / 2)
-
-  slowCalcTimeout = setTimeout(() => {
-    notify('Calculations are running but taking longer than expected...', 'warning')
-  }, slowDuration)
-
-  hardCalcTimeout = setTimeout(() => {
-    showTimeoutDialog(lines)
-  }, timeoutDuration)
-
+/**
+ * Validates and applies user-defined units inside the background calculation worker.
+ * @param {string} uduSource Compiled or raw UDU object-body string.
+ * @returns {Promise<{ keys: string[], items: Array }>} Resolves with validated UDU keys and parsed items.
+ */
+function validateUduInWorker(uduSource) {
   const w = getWorker()
+  const requestId = ++udfValidationRequestId
+  const timeoutDuration = Math.max(3000, (parseInt(app.settings.calcTimeout) || 10) * 1000)
 
-  w.postMessage({
-    type: 'calculate',
-    payload: {
-      taskId: currentTaskId,
-      activePage: app.activePage,
-      lines,
-      settings: {
-        ...app.settings,
-        systemLocale: getSystemLocale()
-      },
-      currencies: app.currencies,
-      udf: store.get('udf') ?? '',
-      udu: store.get('udu') ?? '',
-      sharedBuffer,
-      timedOutLines: Array.from(app.timedOutLines.keys())
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      if (!pendingUdfValidations.has(requestId)) return
+
+      if (worker) {
+        worker.terminate()
+        worker = null
+      }
+
+      finishCalcState()
+      rejectPendingUdfValidations('User-defined unit validation timed out.')
+    }, timeoutDuration)
+
+    pendingUdfValidations.set(requestId, { resolve, reject, timeoutId })
+
+    w.postMessage({
+      type: 'validateUdu',
+      payload: {
+        requestId,
+        udu: uduSource,
+        currencies: app.currencies,
+        useRates: Boolean(app.settings?.currency ?? true)
+      }
+    })
+  })
+}
+
+/**
+ * Tells the background calculation worker to clear its evaluation cache if already spawned.
+ */
+function clearEvaluationCache() {
+  if (worker) {
+    worker.postMessage({ type: 'clearCache' })
+  }
+}
+
+/**
+ * Subscribes calculation and persistence handlers to editor events and window unload.
+ */
+function setupCalcManager() {
+  events.on('editor:changes', (changes) => {
+    if (isMobile) {
+      calculate()
+      return
+    }
+
+    const hasNewLine = changes.some((change) => change.text.length > 1 || change.removed?.length > 1)
+
+    if (hasNewLine) {
+      debouncedCalculate.cancel()
+      calculate()
+    } else {
+      debouncedCalculate()
     }
   })
+
+  events.on('editor:foldChanges', queueFoldStateSave)
+  events.on('editor:update', () => syncOutputHeights(false))
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      debouncedSavePageState.flush()
+    }
+  })
+
+  window.addEventListener('beforeunload', () => {
+    debouncedSavePageState.flush()
+  })
+}
+
+/**
+ * Spawns the background calculation worker early so it initializes in parallel with UI startup.
+ */
+function warmUpWorker() {
+  if (typeof Worker !== 'undefined') {
+    getWorker()
+  }
+}
+
+export {
+  calculate,
+  clearEvaluationCache,
+  debouncedSavePageState,
+  setupCalcManager,
+  validateUdfInWorker,
+  validateUduInWorker,
+  warmUpWorker
 }

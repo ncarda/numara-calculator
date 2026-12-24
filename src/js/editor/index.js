@@ -1,375 +1,64 @@
-import { dom } from '../dom'
-import { calculate, math, syncOutputHeights } from '../calc/calcManager'
-import { showError } from '../ui/dialogs'
-import { app, debounce, store, isMobile } from '../appState'
-
 import CodeMirror from 'codemirror'
+import './addons.js'
 
-import './addons'
-import { initTooltips } from './tooltips'
-import { showSearchPanel, hideSearchPanel, isSearchPanelOpen } from './searchPanel'
+import { dom } from '../dom.js'
+import { app } from '../state/appState.js'
+import { events } from '../state/events.js'
+import { hideOpenDropdowns, showError } from '../ui/dialogs.js'
+import { createFoldMarkerWidget, registerEditorFolding, toggleFoldedOutputs } from './folding.js'
+import { registerEditorHints } from './hints.js'
+import { registerEditorModes } from './mode.js'
+import { hideSearchPanel, isSearchPanelOpen, showSearchPanel } from './searchPanel.js'
+import { getSelectionLineRange, initStats, updateSelectionStats } from './stats.js'
+import { initTooltips } from './tooltips.js'
 
-import * as formulajs from '@formulajs/formulajs'
-import { DateTime } from 'luxon'
+let previousActiveLine = -1
+let forceBottomTimer = null
 
-export const CLASS_NAMES = {
-  CONSTANT: 'cm-constant',
-  CURRENCY: 'cm-currency',
-  DATETIME: 'cm-datetime',
-  EXCEL: 'cm-excel',
-  FORMULAJS: 'cm-formulajs',
-  FUNCTION: 'cm-function',
-  KEYWORD: 'cm-keyword',
-  LINE_NO: 'cm-lineNo',
-  NERDAMER: 'cm-nerdamer',
-  UDF: 'cm-udf',
-  UDU: 'cm-udu',
-  UNIT: 'cm-unit',
-  VARIABLE: 'cm-variable'
-}
+/** Main calculator CodeMirror instance. */
+export let cm = null
 
-const mathEntries = Object.entries(math.expression.mathWithTransform)
-const mathFunctions = mathEntries.filter(([k]) => typeof math[k] === 'function')
-const mathConstants = mathEntries.filter(
-  ([k]) => typeof math[k] !== 'function' && typeof math[k] !== 'boolean' && (math[k]?.value || !isNaN(math[k]))
-)
+/** User-defined function body CodeMirror instance. */
+export let udfEditor = null
+
+/** User-defined functions raw JS CodeMirror instance. */
+export let udfCodeEditor = null
+
+/** User-defined units raw JS CodeMirror instance. */
+export let uduCodeEditor = null
 
 /**
- * Resolves all built-in Math.js units and their prefixes into helper hint structures.
- * @returns {Array<{token: string, hint: {text: string, desc: string, className: string}}>} Array of hints.
+ * Returns all initialized JavaScript CodeMirror instances in the UDF/UDU modal.
+ * @returns {Array<CodeMirror>}
  */
-const units = () =>
-  Object.values(math.Unit.UNITS).flatMap((unit) =>
-    Object.values(unit.prefixes).map((prefix) => {
-      const token = prefix.name + unit.name
-      const unitBase = unit.base.key.replaceAll('_', ' ').toLowerCase()
-      const unitCat = unitBase.charAt(0).toUpperCase() + unitBase.slice(1)
+export function getJsEditors() {
+  return [udfEditor, udfCodeEditor, uduCodeEditor].filter(Boolean)
+}
 
-      return {
-        token,
-        hint: {
-          text: token,
-          desc: unitCat + ' unit',
-          className: CLASS_NAMES.UNIT
-        }
-      }
+/**
+ * Lazily creates the UDF/UDU CodeMirror instances when the UDFU dialog is first opened.
+ */
+export function ensureJsEditors() {
+  const mode = app.settings?.syntax === false ? 'plain' : 'javascript'
+  const matchBrackets = app.settings?.syntax !== false && app.settings?.matchBrackets ? { maxScanLines: 10 } : false
+  const autoCloseBrackets = Boolean(app.settings?.closeBrackets ?? true)
+  const opts = { mode, matchBrackets, autoCloseBrackets }
+
+  if (!udfEditor && dom.udfBodyInput) {
+    udfEditor = createJsEditor(dom.udfBodyInput, 'udfBodyCodeMirror', () => events.emit('udf:save'), {
+      ...opts,
+      viewportMargin: Infinity
     })
-  )
+  }
 
-export const keywords = [
-  { text: '_', desc: 'Answer from last calculated line' },
-  { text: 'ans', desc: 'Answer from last calculated line' },
-  { text: 'avg', desc: 'Average of previous line values' },
-  { text: 'now', desc: 'Current date and time' },
-  { text: 'subavg', desc: 'Average of all lines in previous block' },
-  { text: 'subtotal', desc: 'Total of all lines in previous block' },
-  { text: 'today', desc: 'Current date' },
-  { text: 'total', desc: 'Total of previous line values' }
-]
+  if (!udfCodeEditor && dom.udfCodeInput) {
+    udfCodeEditor = createJsEditor(dom.udfCodeInput, 'udfCodeCodeMirror', () => events.emit('udfCode:save'), opts)
+  }
 
-// Mode tokens
-const functionTokens = new Set(mathFunctions.map(([f]) => f))
-const constantTokens = new Set(mathConstants.map(([c]) => c))
-const unitTokens = new Set(units().map((u) => u.token))
-const keywordTokens = new Set(keywords.map((key) => key.text))
-const excelTokens = new Set(Object.keys(formulajs).map((f) => 'formulajs.' + f))
-
-let currencyTokens = new Set()
-
-/** Rebuild the set of currency symbol glyphs from app.currencies. */
-export function refreshCurrencyTokens() {
-  currencyTokens = new Set(
-    Object.values(app.currencies || {})
-      .map((c) => c?.symbol)
-      .filter(Boolean)
-  )
+  if (!uduCodeEditor && dom.uduCodeInput) {
+    uduCodeEditor = createJsEditor(dom.uduCodeInput, 'uduCodeCodeMirror', () => events.emit('uduCode:save'), opts)
+  }
 }
-
-// Codemirror syntax templates
-CodeMirror.defineMode('numara', () => ({
-  startState: () => ({
-    lastToken: null
-  }),
-  token: (stream, state) => {
-    if (stream.eatSpace()) return null
-
-    if (stream.match(/\/\/.*/) || stream.match(/#.*/)) {
-      state.lastToken = 'comment'
-      return 'comment'
-    }
-
-    if (stream.match(/\d/)) {
-      state.lastToken = 'number'
-      return 'number'
-    }
-
-    if (stream.match(/(?:\+|-|\*|\/|,|;|\.|:|@|~|=|>|<|&|\||`|'|\^|\?|!|%)/)) {
-      const isDot = stream.current() === '.'
-      let nextState = 'operator'
-
-      if (isDot) {
-        if (state.lastToken === 'formulajs') nextState = 'formulajs.'
-        else if (state.lastToken === 'nerdamer') nextState = 'nerdamer.'
-        else if (state.lastToken === 'datetime') nextState = 'datetime.'
-      }
-
-      state.lastToken = nextState
-
-      return 'operator'
-    }
-    if (stream.match(/\bformulajs(?=[.]|\b)/)) {
-      state.lastToken = 'formulajs'
-      return 'formulajs'
-    }
-
-    if (stream.match(/\bnerdamer(?=[.(]|\b)/)) {
-      state.lastToken = 'nerdamer'
-      return 'nerdamer'
-    }
-
-    if (stream.match(/\bDateTime(?=[.]|\b)/)) {
-      state.lastToken = 'datetime'
-      return 'datetime'
-    }
-
-    const startChar = stream.peek()
-
-    if (currencyTokens.has(startChar) && !/[\p{L}]/u.test(startChar)) {
-      stream.next()
-      state.lastToken = 'currency'
-      return 'currency'
-    }
-
-    stream.eatWhile(/[\w\p{L}\p{M}]/u)
-
-    const cmStream = stream.current()
-
-    let style = null
-    if (cmStream) {
-      if (state.lastToken === 'formulajs.') {
-        style = 'excel'
-      } else if (state.lastToken === 'nerdamer.') {
-        style = 'nerdamer'
-      } else if (state.lastToken === 'datetime.') {
-        style = 'function'
-      } else {
-        if (currencyTokens.has(cmStream)) style = 'currency'
-        else if (/\bline\d+\b/.test(cmStream)) style = 'lineNo'
-        else if (keywordTokens.has(cmStream)) style = 'keyword'
-        else if (app.mathScope.has(cmStream) && typeof app.mathScope.get(cmStream) !== 'function') style = 'variable'
-        else if (math.Unit.UNITS[cmStream]?.base.key === 'USD_STUFF') style = 'currency'
-        else if (functionTokens.has(cmStream) || dateTimeMethodsSet.has(cmStream)) style = 'function'
-        else if (constantTokens.has(cmStream)) style = 'constant'
-        else if (unitTokens.has(cmStream)) style = 'unit'
-        else if (app.udfList.includes(cmStream)) style = 'udf'
-        else if (app.uduList.includes(cmStream)) style = 'udu'
-        else if (excelTokens.has(cmStream)) style = 'excel'
-        else style = 'text'
-      }
-    }
-
-    if (style) {
-      state.lastToken = style
-      return style
-    }
-
-    stream.next()
-    state.lastToken = 'text'
-    return 'text'
-  }
-}))
-
-CodeMirror.defineMode('plain', () => ({
-  token: (stream) => {
-    stream.next()
-    return 'plain'
-  }
-}))
-
-// Editor hints
-const functionHints = mathFunctions
-  .filter(([f]) => f !== 'DateTime')
-  .map(([f]) => ({ text: f, className: CLASS_NAMES.FUNCTION }))
-const constantHints = mathConstants.map(([c]) => ({
-  text: c,
-  desc: math.help(c).doc.description,
-  className: CLASS_NAMES.CONSTANT
-}))
-const unitHints = units().map((u) => u.hint)
-const keywordHints = keywords.map((key) => ({ ...key, className: CLASS_NAMES.KEYWORD }))
-const excelHints = [...excelTokens].map((f) => ({ text: f, className: CLASS_NAMES.EXCEL }))
-
-const dateTimeStaticMethods = Object.getOwnPropertyNames(DateTime).filter(
-  (prop) => typeof DateTime[prop] === 'function'
-)
-
-const dateTimeStaticHints = [
-  { text: 'DateTime', className: CLASS_NAMES.DATETIME, desc: 'Luxon DateTime class' },
-  ...dateTimeStaticMethods.map((m) => ({
-    text: `DateTime.${m}`,
-    className: CLASS_NAMES.DATETIME,
-    desc: `DateTime.${m} static method`,
-    render: (el) => {
-      el.innerHTML = `<span class="cm-datetime">DateTime</span>.<span class="cm-function">${m}</span>`
-    }
-  }))
-]
-
-const dateTimeInstanceMethods = Object.getOwnPropertyNames(DateTime.prototype).filter(
-  (prop) => typeof DateTime.prototype[prop] === 'function' && prop !== 'constructor' && !prop.startsWith('_')
-)
-
-const dateTimeMethodsSet = new Set([...dateTimeStaticMethods, ...dateTimeInstanceMethods])
-
-export const numaraHints = [
-  ...functionHints,
-  ...constantHints,
-  ...unitHints,
-  ...keywordHints,
-  ...excelHints,
-  ...dateTimeStaticHints
-]
-
-CodeMirror.registerHelper('hint', 'numaraHints', (editor) => {
-  const cmCursor = editor.getCursor()
-  const cmCursorLine = editor.getLine(cmCursor.line)
-
-  let start = cmCursor.ch
-  let end = start
-
-  while (end < cmCursorLine.length && /[\w.$\p{L}\p{M}]/u.test(cmCursorLine.charAt(end))) ++end
-  while (start && /[\w.$\p{L}\p{M}]/u.test(cmCursorLine.charAt(start - 1))) --start
-
-  let curStr = cmCursorLine.slice(start, end)
-  let curWord = start !== end && curStr
-  let list = []
-
-  if (curStr && curWord) {
-    const searchWord = curWord.toLowerCase()
-    const variableHints = []
-
-    // Build hints for all variables from the current math scope
-    for (const key of app.mathScope.keys()) {
-      if (!keywordTokens.has(key)) {
-        const lineMatch = key.match(/^line(\d+)$/)
-
-        if (lineMatch) {
-          const lineNum = parseInt(lineMatch[1], 10)
-
-          if (lineNum >= cmCursor.line + 1) continue
-        }
-        variableHints.push({ text: key, className: CLASS_NAMES.VARIABLE })
-      }
-    }
-
-    const userFunctionHints = app.udfList.map((funcName) => ({ text: funcName, className: CLASS_NAMES.FUNCTION }))
-    const userUnitHints = app.uduList.map((unitName) => ({ text: unitName, className: CLASS_NAMES.UNIT }))
-
-    let matches
-
-    if (curStr.includes('.')) {
-      const dotIndex = curStr.lastIndexOf('.')
-      const prefix = curStr.slice(0, dotIndex + 1)
-      const suffix = curStr.slice(dotIndex + 1).toLowerCase()
-
-      if (prefix.toLowerCase() === 'datetime.') {
-        matches = dateTimeStaticHints.filter(({ text }) => text.toLowerCase().startsWith(searchWord))
-      } else if (prefix.toLowerCase() === 'formulajs.') {
-        matches = excelHints.filter(({ text }) => text.toLowerCase().startsWith(searchWord))
-      } else {
-        matches = dateTimeInstanceMethods
-          .filter((m) => m.toLowerCase().startsWith(suffix))
-          .map((m) => ({
-            text: prefix + m,
-            className: CLASS_NAMES.DATETIME,
-            desc: `DateTime.${m} instance method`,
-            render: (el) => {
-              el.innerHTML = `<span class="cm-variable">${prefix.slice(0, -1)}</span>.<span class="cm-function">${m}</span>`
-            }
-          }))
-      }
-    } else {
-      const match = ({ text }) => text.toLowerCase().startsWith(searchWord)
-
-      matches = [
-        ...numaraHints.filter(match),
-        ...variableHints.filter(match),
-        ...userFunctionHints.filter(match),
-        ...userUnitHints.filter(match)
-      ]
-    }
-
-    list = matches.sort((a, b) => a.text.localeCompare(b.text, undefined, { numeric: true }))
-  }
-
-  return {
-    list,
-    from: CodeMirror.Pos(cmCursor.line, start),
-    to: CodeMirror.Pos(cmCursor.line, end)
-  }
-})
-
-CodeMirror.commands.autocomplete = (cm) => {
-  CodeMirror.showHint(cm, CodeMirror.hint.numaraHints, {
-    completeSingle: false,
-    extraKeys: { Enter: 'newline' }
-  })
-}
-
-const HEADER_REGEXP = /^\s*(?:\/\/\s*)?(#{1,6})\s+(.*)$/
-const END_SECTION_REGEXP = /^\s*(?:\/\/\s*)?#[!\s]*$/
-
-CodeMirror.registerHelper('fold', 'numara', (cm, start) => {
-  const startLineText = cm.getLine(start.line)
-
-  if (!startLineText) return
-
-  // Check for markdown headers
-  const match = HEADER_REGEXP.exec(startLineText)
-
-  if (match) {
-    const headerLevel = match[1].length
-    const lastLine = cm.lineCount() - 1
-    let endLine = -1
-
-    for (let i = start.line + 1; i <= lastLine; i++) {
-      const text = cm.getLine(i)
-
-      if (END_SECTION_REGEXP.test(text)) {
-        endLine = i
-        break
-      }
-
-      const m = HEADER_REGEXP.exec(text)
-
-      if (m) {
-        const nextLevel = m[1].length
-
-        if (nextLevel <= headerLevel) {
-          endLine = i - 1
-          break
-        }
-      }
-    }
-
-    if (endLine === -1) {
-      endLine = lastLine
-    }
-
-    if (endLine > start.line) {
-      while (endLine > start.line && cm.getLine(endLine).trim() === '') {
-        endLine--
-      }
-
-      if (endLine > start.line) {
-        return {
-          from: CodeMirror.Pos(start.line, startLineText.length),
-          to: CodeMirror.Pos(endLine, cm.getLine(endLine).length)
-        }
-      }
-    }
-  }
-})
 
 /**
  * Forces CodeMirror editor scroll to focus line alignment at the bottom of the visible screen.
@@ -379,7 +68,7 @@ function cmForceBottom() {
   const totalLines = cm.lineCount()
 
   if (line === totalLines - 1) {
-    const inputScroll = dom.el('.CodeMirror-scroll')
+    const inputScroll = cm.getScrollerElement()
 
     inputScroll.scrollTop = inputScroll.scrollHeight
     dom.output.scrollTop = dom.output.scrollHeight
@@ -388,7 +77,7 @@ function cmForceBottom() {
   }
 
   const lineRect = cm.charCoords({ line, ch: 0 }, 'window')
-  const barTop = dom.el('.CodeMirror-hscrollbar')?.getBoundingClientRect()?.top
+  const barTop = cm.display.scrollbars?.horiz?.getBoundingClientRect()?.top
 
   if (barTop === undefined) return
 
@@ -399,240 +88,240 @@ function cmForceBottom() {
   }
 }
 
-/** Toggles comments on the selected lines.
- * @param {CodeMirror} cm The CodeMirror instance to toggle comments on.
+/**
+ * Toggles comments on the selected lines.
+ * @param {CodeMirror} cmInstance The CodeMirror instance to toggle comments on.
  */
-function toggleComment(cm) {
-  cm.operation(() => {
-    for (const selection of cm.listSelections()) {
-      const startLine = Math.min(selection.anchor.line, selection.head.line)
-      const endLine = Math.max(selection.anchor.line, selection.head.line)
+function toggleComment(cmInstance) {
+  cmInstance.operation(() => {
+    for (const selection of cmInstance.listSelections()) {
+      const { startLine, endLine } = getSelectionLineRange(selection)
+
       const lines = []
 
       for (let i = startLine; i <= endLine; i++) {
-        const line = cm.getLine(i)
+        const line = cmInstance.getLine(i)
 
         if (line != null) lines.push(line)
       }
 
-      const allCommented = lines.every((line) => line.trim().startsWith('//'))
+      const nonEmptyLines = lines.filter((line) => line.trim() !== '')
+      const allCommented = (nonEmptyLines.length > 0 ? nonEmptyLines : lines).every((line) =>
+        line.trim().startsWith('//')
+      )
 
       for (let i = startLine; i <= endLine; i++) {
-        const line = cm.getLine(i)
+        const line = cmInstance.getLine(i)
 
-        if (line == null) continue
+        if (line == null || (nonEmptyLines.length > 0 && line.trim() === '')) continue
 
-        const newLine = allCommented
-          ? line.replace(/^(\s*)\/\/\s?/, '$1') // Remove comment
-          : line.replace(/^(\s*)/, '$1// ') // Add comment
+        if (allCommented) {
+          const match = line.match(/^(\s*)(\/\/\s?)/)
 
-        cm.replaceRange(newLine, { line: i, ch: 0 }, { line: i, ch: line.length })
-      }
-    }
-  })
-}
-
-/** CodeMirror instances. */
-export const cm = CodeMirror.fromTextArea(dom.inputArea, {
-  autofocus: true,
-  coverGutterNextToScrollbar: true,
-  extraKeys: {
-    'Ctrl-Space': 'autocomplete',
-    'Cmd-/': toggleComment,
-    'Ctrl-/': toggleComment,
-    'Ctrl-Q': (cm) => cm.foldCode(cm.getCursor()),
-    'Cmd-F': (cm) => showSearchPanel(cm, false),
-    'Ctrl-F': (cm) => showSearchPanel(cm, false),
-    'Cmd-Alt-F': (cm) => showSearchPanel(cm, true),
-    'Ctrl-H': (cm) => showSearchPanel(cm, true),
-    Esc: (cm) => {
-      if (isSearchPanelOpen()) {
-        hideSearchPanel(cm)
-      } else {
-        return CodeMirror.Pass
-      }
-    }
-  },
-  flattenSpans: true,
-  foldGutter: {
-    rangeFinder: CodeMirror.fold.numara,
-    foldOnChangeTimeSpan: 1,
-    updateViewportTimeSpan: 1
-  },
-  gutters: ['CodeMirror-foldgutter', 'CodeMirror-linenumbers'],
-  mode: 'numara',
-  smartIndent: false,
-  theme: 'numara',
-  viewportMargin: Infinity
-})
-
-cm.getInputField().setAttribute('id', 'inputAreaCodeMirror')
-cm.getInputField().setAttribute('name', 'inputAreaCodeMirror')
-
-const udOptions = { autoCloseBrackets: true, autofocus: true, mode: 'javascript', smartIndent: false, tabSize: 2 }
-
-// Set the placeholder values of the user defined dialog CodeMirror instances
-const udfPlaceholder = 'xyz: (x, y, z) => {\n\treturn x+y+z\n},\n\nmyConstant: 123'
-const uduPlaceholder = 'foo: "18 foot",\nbar: "40 foo"'
-
-dom.udfInput.setAttribute('placeholder', udfPlaceholder)
-dom.uduInput.setAttribute('placeholder', uduPlaceholder)
-
-export const udfInput = CodeMirror.fromTextArea(dom.udfInput, udOptions)
-export const uduInput = CodeMirror.fromTextArea(dom.uduInput, udOptions)
-
-udfInput.getInputField().setAttribute('id', 'udfInputCodeMirror')
-udfInput.getInputField().setAttribute('name', 'udfInputCodeMirror')
-uduInput.getInputField().setAttribute('id', 'uduInputCodeMirror')
-uduInput.getInputField().setAttribute('name', 'uduInputCodeMirror')
-
-export const debouncedCalculate = debounce(calculate, 100)
-
-cm.on('changes', (cm, changes) => {
-  if (app.loadingPage) return
-
-  if (isMobile) {
-    calculate()
-    return
-  }
-
-  const hasNewLine = changes.some(
-    (change) =>
-      change.text.length > 1 || change.removed?.length > 1 || (change.origin === '+input' && change.text.includes(''))
-  )
-
-  if (hasNewLine) {
-    debouncedCalculate.flush()
-    calculate()
-  } else {
-    debouncedCalculate()
-  }
-})
-
-/**
- * Toggle folded outputs.
- * @param {number} fromLine Start line.
- * @param {number} toLine End line.
- * @param {boolean} isFolded Whether the outputs are folded.
- */
-function toggleFoldedOutputs(fromLine, toLine, isFolded) {
-  const hasLineWidget = app.settings.answerPosition === 'bottom'
-
-  for (let i = fromLine + 1; i <= toLine; i++) {
-    if (hasLineWidget) {
-      const lineHandle = cm.getLineHandle(i)
-
-      if (lineHandle) {
-        const widget = app.widgetMap.get(lineHandle)
-
-        if (widget) {
-          const newDisplay = isFolded ? 'none' : ''
-
-          if (widget.node.style.display !== newDisplay) {
-            widget.node.style.display = newDisplay
-            widget.changed()
+          if (match) {
+            cmInstance.replaceRange(
+              '',
+              { line: i, ch: match[1].length },
+              { line: i, ch: match[1].length + match[2].length }
+            )
           }
+        } else {
+          const indentLen = line.match(/^\s*/)[0].length
+
+          cmInstance.replaceRange('// ', { line: i, ch: indentLen }, { line: i, ch: indentLen })
         }
       }
-    } else {
-      const el = dom.el(`[data-index="${i}"]`)
-
-      if (el) {
-        el.style.display = isFolded ? 'none' : ''
-      }
     }
-  }
+  })
 }
-
-cm.on('fold', (cm, from, to) => {
-  if (app.loadingPage) return
-
-  toggleFoldedOutputs(from.line, to.line, true)
-  calculate()
-})
-
-cm.on('unfold', (cm, from, to) => {
-  if (app.loadingPage) return
-
-  toggleFoldedOutputs(from.line, to.line, false)
-  calculate()
-})
-
-cm.on('update', () => {
-  if (app.loadingPage) return
-
-  syncOutputHeights()
-})
-
-cm.on('inputRead', (cm) => {
-  if (!app.settings.autocomplete) return
-
-  CodeMirror.commands.autocomplete(cm)
-})
-
-let previousActiveLine = -1
-
-cm.on('cursorActivity', (cm) => {
-  const activeLine = cm.getCursor().line
-
-  if (previousActiveLine !== -1 && previousActiveLine !== activeLine) {
-    cm.removeLineClass(previousActiveLine, 'gutter', 'activeLine')
-  }
-
-  cm.addLineClass(activeLine, 'gutter', 'activeLine')
-  previousActiveLine = activeLine
-
-  setTimeout(cmForceBottom, 20)
-
-  const pages = store.get('pages')
-  const page = pages.find((page) => page.id === app.activePage)
-
-  if (!page) return
-
-  page.cursor = cm.getCursor()
-
-  store.set('pages', pages)
-})
-
-cm.on('gutterClick', (cm, line, gutter) => {
-  if (gutter !== 'CodeMirror-linenumbers') return
-
-  const lineNo = line + 1
-  const activeLine = cm.getCursor().line + 1
-  const error = dom.el('[data-index="' + line + '"]')?.firstChild?.dataset.error
-
-  if (error) {
-    showError(`Error on Line ${lineNo}`, error)
-    return
-  }
-
-  if (activeLine <= lineNo) return
-
-  cm.replaceSelection('line' + lineNo)
-})
-
-cm.on('scrollCursorIntoView', cmForceBottom)
 
 /**
- * Refreshes the given CodeMirror editor and focuses it after a short delay.
- * @param {CodeMirror} editor CodeMirror instance to refresh and focus.
+ * Highlights a JavaScript source string into `containerEl` using CodeMirror `runMode`.
+ * @param {string} code Source code to highlight.
+ * @param {HTMLElement|null} containerEl Target container element.
  */
-export function refreshEditor(editor = cm) {
-  editor.operation(() => {
-    editor.refresh()
-    editor.setOption('mode', editor.getOption('mode'))
-  })
+export function highlightJsCode(code, containerEl) {
+  if (!containerEl) return
 
-  setTimeout(() => editor.focus(), 100)
+  if (app.settings?.syntax !== false && typeof CodeMirror.runMode === 'function') {
+    CodeMirror.runMode(code, 'javascript', containerEl, { tabSize: 2 })
+  } else {
+    containerEl.textContent = code
+  }
 }
 
-document.addEventListener('keydown', (event) => {
-  app.refreshCM = !event.repeat
-})
+/**
+ * Refreshes the CodeMirror editor layout and syntax mode.
+ */
+export function refreshEditor() {
+  cm.operation(() => {
+    cm.refresh()
+    cm.setOption('mode', cm.getOption('mode'))
+  })
+}
 
-document.addEventListener('keyup', () => {
-  app.refreshCM = true
-})
+function createJsEditor(textareaEl, id, onSave, extraOptions = {}) {
+  const editor = CodeMirror.fromTextArea(textareaEl, {
+    autoCloseBrackets: true,
+    extraKeys: {
+      Tab: (cmEditor) => cmEditor.replaceSelection('  '),
+      'Shift-Tab': 'indentLess',
+      'Cmd-Enter': onSave,
+      'Ctrl-Enter': onSave,
+      'Cmd-/': toggleComment,
+      'Ctrl-/': toggleComment
+    },
+    indentUnit: 2,
+    lineWrapping: true,
+    matchBrackets: { maxScanLines: 10 },
+    mode: 'javascript',
+    smartIndent: true,
+    tabSize: 2,
+    theme: 'udfu',
+    ...extraOptions
+  })
 
-// Initialize tooltips hover trigger
-initTooltips(cm, numaraHints, keywords, currencyTokens, CLASS_NAMES, dateTimeInstanceMethods)
+  const inputField = editor.getInputField()
+  inputField.setAttribute('id', id)
+  inputField.setAttribute('name', id)
+  inputField.setAttribute('autocorrect', 'off')
+  inputField.setAttribute('autocapitalize', 'off')
+  inputField.setAttribute('spellcheck', 'false')
+
+  return editor
+}
+
+/**
+ * Initializes CodeMirror, registers editor modes/hints/folding, and binds event listeners.
+ */
+export function setupEditor() {
+  registerEditorModes()
+  registerEditorHints()
+  registerEditorFolding()
+
+  cm = CodeMirror.fromTextArea(dom.inputArea, {
+    autofocus: true,
+    coverGutterNextToScrollbar: true,
+    extraKeys: {
+      'Ctrl-Space': 'autocomplete',
+      'Cmd-/': toggleComment,
+      'Ctrl-/': toggleComment,
+      'Ctrl-Q': (editor) => editor.foldCode(editor.getCursor(), { rangeFinder: CodeMirror.fold.numara, scanUp: true }),
+      'Cmd-F': (editor) => showSearchPanel(editor, false),
+      'Ctrl-F': (editor) => showSearchPanel(editor, false),
+      'Cmd-Alt-F': (editor) => showSearchPanel(editor, true),
+      'Ctrl-H': (editor) => showSearchPanel(editor, true),
+      Esc: (editor) => {
+        if (!isSearchPanelOpen()) {
+          return CodeMirror.Pass
+        }
+
+        hideSearchPanel(editor)
+      }
+    },
+    flattenSpans: true,
+    foldGutter: {
+      rangeFinder: CodeMirror.fold.numara,
+      foldOnChangeTimeSpan: 1,
+      updateViewportTimeSpan: 1
+    },
+    foldOptions: {
+      rangeFinder: CodeMirror.fold.numara,
+      widget: createFoldMarkerWidget
+    },
+    gutters: ['CodeMirror-foldgutter', 'CodeMirror-linenumbers'],
+    mode: 'numara',
+    smartIndent: false,
+    theme: 'numara',
+    undoDepth: 100,
+    viewportMargin: Infinity
+  })
+
+  const field = cm.getInputField()
+  field.setAttribute('id', 'inputAreaCodeMirror')
+  field.setAttribute('name', 'inputAreaCodeMirror')
+  field.setAttribute('autocorrect', 'off')
+  field.setAttribute('autocapitalize', 'off')
+  field.setAttribute('spellcheck', 'false')
+
+  cm.getWrapperElement().addEventListener('pointerdown', () => hideOpenDropdowns())
+
+  events.on('ui:modalsClosed', () => {
+    if (!isSearchPanelOpen()) {
+      setTimeout(() => cm?.focus(), 100)
+    }
+  })
+
+  cm.on('changes', (_editor, changes) => {
+    if (app.loadingPage) return
+
+    events.emit('editor:changes', changes)
+  })
+
+  const handleFoldChange = (isFolded) => (editor, from, to) => {
+    if (app.loadingPage) return
+
+    toggleFoldedOutputs(editor, from.line, to.line, isFolded)
+    events.emit('editor:foldChanges')
+  }
+
+  cm.on('fold', handleFoldChange(true))
+  cm.on('unfold', handleFoldChange(false))
+
+  cm.on('update', () => {
+    if (app.loadingPage) return
+
+    events.emit('editor:update')
+  })
+
+  cm.on('inputRead', (editor) => {
+    if (!app.settings.autocomplete) return
+
+    CodeMirror.commands.autocomplete(editor)
+  })
+
+  cm.on('cursorActivity', (editor) => {
+    const activeLine = editor.getCursor().line
+    const hasActiveClass = editor.lineInfo(activeLine)?.gutterClass?.includes('activeLine')
+
+    if (previousActiveLine !== activeLine || !hasActiveClass) {
+      editor.operation(() => {
+        if (previousActiveLine !== -1 && previousActiveLine < editor.lineCount()) {
+          editor.removeLineClass(previousActiveLine, 'gutter', 'activeLine')
+        }
+
+        editor.addLineClass(activeLine, 'gutter', 'activeLine')
+      })
+
+      previousActiveLine = activeLine
+    }
+
+    updateSelectionStats(editor)
+    clearTimeout(forceBottomTimer)
+    forceBottomTimer = setTimeout(cmForceBottom, 20)
+  })
+
+  cm.on('gutterClick', (editor, line, gutter) => {
+    if (gutter !== 'CodeMirror-linenumbers') return
+
+    const lineNo = line + 1
+    const activeLine = editor.getCursor().line + 1
+    const error = dom.el(`#mainPanel [data-index="${line}"]`)?.firstChild?.dataset.error
+
+    if (error) {
+      showError(`Error on Line ${lineNo}`, error)
+      return
+    }
+
+    if (activeLine <= lineNo) return
+
+    editor.replaceSelection('line' + lineNo)
+  })
+
+  cm.on('scrollCursorIntoView', cmForceBottom)
+
+  initStats(cm)
+  initTooltips(cm)
+
+  document.fonts?.ready?.then(() => cm?.refresh())
+}

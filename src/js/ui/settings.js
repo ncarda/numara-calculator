@@ -1,201 +1,359 @@
-import { colors } from './theme'
-import { dom } from '../dom'
-import { cm, udfInput, uduInput } from '../editor'
-import { calculate, clearEvaluationCache, math } from '../calc/calcManager'
-import { getRates } from '../calc/currencies'
-import { confirm, modal, showError } from './dialogs'
-import { setupSideBar } from './pageManager'
-import { app, checkSize, getSystemLocale, getTheme, isElectron, isMac, store } from '../appState'
-import { triggerFolderSync, clearSyncCache } from '../calc/sync'
+import UIkit from 'uikit'
 
-import { applyChange, observableDiff } from '@bornova/deep-diff'
+import { calculate, clearEvaluationCache } from '../calc/calcManager.js'
+import { getRates } from '../calc/currencies.js'
+import { syncOutputHeights } from '../calc/outputRenderer.js'
+import { refreshCurrencyState } from '../core/mathInstance.js'
+import { escapeHTML, usesSemicolonArgSep } from '../core/utils.js'
+import { dom } from '../dom.js'
+import { cm, getJsEditors } from '../editor/index.js'
+import { clearSyncCache, triggerFolderSync, updateSyncUiState } from '../pages/sync.js'
+import { app, DEFAULT_INPUT_WIDTH, DEFAULT_SETTINGS, SETTING_SELECT_OPTIONS } from '../state/appState.js'
+import { DEFAULT_APP_HEIGHT, DEFAULT_APP_WIDTH, isElectron, isLinux, isMac, isMobile } from '../state/env.js'
+import { initStoreObject, store } from '../state/store.js'
+import { confirm, modal, showError } from './dialogs.js'
+import { checkSize, getDockedPageListWidth, setupPageList } from './pageList.js'
+import { colors } from './theme.js'
+
+let updateInterval
+let eventsInitialized = false
+
+const RANGE_KEYS = ['precision', 'expUpper', 'expLower', 'calcTimeout']
+
+const FONT_SIZE_ZOOM_MAP = {
+  smaller: { '12px': '11px', '13px': '12px', '14px': '13px', '15px': '14px', '16px': '15px' },
+  normal: { '12px': '12px', '13px': '13px', '14px': '14px', '15px': '15px', '16px': '16px' },
+  larger: { '12px': '13px', '13px': '14px', '14px': '15px', '15px': '16px', '16px': '17px' }
+}
+
+const LINE_HEIGHT_ZOOM_MAP = {
+  smaller: { '17px': '16px', '21px': '20px', '26px': '24px', '30px': '28px', '34px': '32px' },
+  normal: { '17px': '17px', '21px': '21px', '26px': '26px', '30px': '30px', '34px': '34px' },
+  larger: { '17px': '18px', '21px': '22px', '26px': '28px', '30px': '32px', '34px': '36px' }
+}
 
 /**
- * Apply input/output panel widths and styles based on the current answerPosition setting.
- * Called on startup (setupPanelResizer) and on every settings change (settings.apply).
+ * Check if a setting is modified from its default value and toggle its indicator dot.
+ * @param {string} key The setting key.
  */
-export function applyAnswerPositionLayout() {
-  switch (app.settings.answerPosition) {
-    case 'bottom':
-      dom.input.style.width = '100%'
-      dom.output.style.width = '20px'
-      dom.output.style.minWidth = '20px'
-      dom.output.style.textAlign = 'right'
-      break
-    case 'left':
-      dom.input.style.width = (store.get('inputWidth') || 60) + '%'
-      dom.output.style.minWidth = '120px'
-      dom.output.style.textAlign = 'left'
-      break
-    case 'right':
-    default:
-      dom.input.style.width = '60%'
-      dom.output.style.textAlign = 'right'
-      break
-  }
+function checkMods(key) {
+  const el = dom.el('#' + key + 'Mod')
 
-  dom.panelDivider.style.display = app.settings.answerPosition === 'left' ? 'block' : 'none'
+  if (el) {
+    el.style.display = app.settings[key] !== settings.defaults[key] ? 'inline-block' : 'none'
+  }
 }
 
 /** Configures warnings by checking a condition mapped to a dom component. */
 function checkWarnings() {
   dom.bigNumWarn.style.display = app.settings.numericOutput === 'BigNumber' ? 'inline-flex' : 'none'
-  dom.localeWarn.style.display =
-    app.settings.thouSep !== 'disabled' && app.settings.inputLocale ? 'inline-flex' : 'none'
-}
-
-/** Updates the sync directory path display text and styles. */
-function updateSyncDirPathDisplay(path) {
-  const selectSyncDirButton = dom.el('#selectSyncDirButton')
-
-  if (selectSyncDirButton) {
-    if (path) {
-      selectSyncDirButton.textContent = path
-      selectSyncDirButton.setAttribute('uk-tooltip', `title: ${path}; pos: bottom`)
-    } else {
-      selectSyncDirButton.textContent = 'Choose Folder'
-      selectSyncDirButton.removeAttribute('uk-tooltip')
-    }
-  }
+  dom.localeWarn.style.display = usesSemicolonArgSep(app.settings) ? 'inline-flex' : 'none'
 }
 
 /**
  * Populates a select HTML element with given options.
  *
  * @param {HTMLSelectElement} selectEl The select element to populate.
- * @param {Array<string|Array>} options The options to add. Each option can be a string or an array [label, value].
- * @param {string|null} [disabledValue=null] An optional value to disable in the select options.
+ * @param {Array<[string|null, string]>} options Ordered `[value, label]` tuples (`null` value renders a disabled option).
  */
-function populateSelect(selectEl, options, disabledValue = null) {
-  const htmlOptions = options.map((option) => {
-    const [value, opt] = Object.entries(option)[0]
-
-    return value === disabledValue ? `<option disabled>${opt}</option>` : `<option value="${value}">${opt}</option>`
-  })
-
-  selectEl.innerHTML = htmlOptions.join('')
+function populateSelect(selectEl, options) {
+  selectEl.innerHTML = options
+    .map(([value, label]) =>
+      value === null ? `<option disabled>${label}</option>` : `<option value="${value}">${label}</option>`
+    )
+    .join('')
 }
 
-let updateInterval
+/**
+ * Binds UI event listeners for settings dialog controls.
+ */
+function setupSettingsEvents() {
+  if (eventsInitialized) return
+
+  eventsInitialized = true
+
+  UIkit.util.on('#dialogSettings', 'beforeshow', settings.prep, { self: true })
+
+  if (isElectron) {
+    numara.themeUpdate(() => settings.setTheme())
+  }
+
+  dom.defaultSettingsButton.addEventListener('click', () => {
+    confirm('All settings will revert back to defaults.', async (keepSync = dom.confirmKeepSync?.checked) => {
+      const currentSyncDir = app.settings.syncDir
+      const currentSyncDirEnabled = app.settings.syncDirEnabled
+
+      app.settings = { ...settings.defaults }
+
+      if (keepSync) {
+        app.settings.syncDir = currentSyncDir
+        app.settings.syncDirEnabled = currentSyncDirEnabled
+      }
+
+      store.remove('inputWidth')
+      store.remove('pageListWidth')
+
+      await settings.prep()
+      await settings.apply()
+      settings.save()
+
+      setTimeout(() => {
+        modal.center('#dialogSettings', true)
+      }, 250)
+    })
+
+    if (app.settings.syncDirEnabled && dom.confirmKeepSyncContainer) {
+      dom.confirmKeepSyncContainer.style.display = 'block'
+    }
+  })
+
+  dom.dialogSettingsReset.addEventListener('click', () => {
+    confirm('All user settings and data will be lost.', () => {
+      if (isElectron) {
+        numara.resetApp()
+      } else {
+        localStorage.clear()
+        location.reload()
+      }
+    })
+  })
+
+  dom.bigNumWarn.addEventListener('click', () => {
+    showError(
+      'Caution: BigNumber Limitations',
+      `Using the BigNumber may break function plotting and is not compatible with some math functions. 
+      It may also cause unexpected behavior and affect overall performance.<br><br>
+      <a target="_blank" rel="noopener noreferrer" href="https://mathjs.org/docs/datatypes/bignumbers.html">Read more on BigNumbers</a>`,
+      true
+    )
+  })
+
+  dom.localeWarn.addEventListener('click', () => {
+    if (app.settings.mixedInput) {
+      showError(
+        'Caution: Mixed input format (Experimental)',
+        `Mixed input format is experimental. Because comma (,) can be used as a decimal separator, you must use semicolon (;) as the argument separator in all applicable functions. Ex. sum(1;3) // 4<br><br>Ambiguous 3-digit values like 1,234 or 1.234 are resolved using your selected Number format (${escapeHTML(app.settings.numberFormat)}), which may differ from the source format.`,
+        true
+      )
+    } else {
+      showError(
+        'Caution: Semicolon argument separator',
+        `When ${app.settings.numberFormat} format is selected, comma (,) is used as the decimal separator. Therefore, you must use semicolon (;) as the argument separator in all applicable functions. Ex. sum(1;3) // 4`
+      )
+    }
+  })
+
+  RANGE_KEYS.forEach((key) => {
+    dom[key].addEventListener('input', () => {
+      dom[`${key}Label`].textContent = dom[key].value
+    })
+  })
+
+  dom.updateRatesLink.addEventListener('click', () => getRates(true))
+
+  dom.els('.theme-pill-button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = btn.getAttribute('data-theme-value')
+      const themeInput = dom.el('#theme')
+
+      if (themeInput && themeInput.value !== val) {
+        themeInput.value = val
+        themeInput.dispatchEvent(new Event('change'))
+
+        dom.els('.theme-pill-button').forEach((b) => {
+          b.classList.toggle('active', b.getAttribute('data-theme-value') === val)
+        })
+      }
+    })
+  })
+
+  if (isElectron) {
+    if (dom.selectSyncDirButton) {
+      dom.selectSyncDirButton.addEventListener('click', async (e) => {
+        e.preventDefault()
+        const path = await numara.selectSyncDirectory()
+
+        if (path) {
+          updateSyncUiState(dom.syncDirEnabled?.checked ?? true, path)
+          dom.syncDir?.dispatchEvent(new Event('change'))
+        }
+      })
+
+      dom.selectSyncDirButton.addEventListener('contextmenu', (e) => {
+        e.preventDefault()
+        if (app.settings.syncDir) {
+          numara.syncDirContextMenu(app.settings.syncDir)
+        }
+      })
+    }
+  }
+
+  dom.els('.settingItem').forEach((el) => {
+    el.addEventListener('change', async () => {
+      const id = el.getAttribute('id')
+
+      if (id === 'syncDirEnabled' && el.checked && !dom.syncDir.value) {
+        const path = await numara.selectSyncDirectory()
+
+        if (path) {
+          updateSyncUiState(true, path)
+        } else {
+          el.checked = false
+          showError('Sync Folder Required', 'A folder must be chosen to enable directory sync.')
+        }
+      }
+
+      settings.save()
+      await settings.apply()
+
+      if (id === 'syncDirEnabled' || id === 'syncDir') {
+        if (app.settings.syncDirEnabled && app.settings.syncDir) {
+          triggerFolderSync().catch(console.error)
+        } else if (!isElectron) {
+          clearSyncCache()
+        }
+      }
+
+      if (id === 'pageListPosition' || id === 'zoomLevel') {
+        setTimeout(() => {
+          modal.center('#dialogSettings', true)
+        }, 250)
+      }
+    })
+  })
+
+  if (isElectron) {
+    dom.resetSizeButton.addEventListener('click', async () => {
+      UIkit.tooltip(dom.resetSizeButton)?.hide()
+      const pageListWidth = app.settings.pageListPosition === 'dock' ? getDockedPageListWidth() : 0
+
+      await numara.resetSize(DEFAULT_APP_WIDTH, DEFAULT_APP_HEIGHT, pageListWidth)
+      setupPageList(true, true)
+      modal.centerOpen(true, DEFAULT_APP_WIDTH + pageListWidth, DEFAULT_APP_HEIGHT)
+
+      setTimeout(() => {
+        checkSize()
+        modal.center('#dialogSettings', true)
+      }, 250)
+    })
+  }
+}
+
+/**
+ * Get the active application theme ('dark' or 'light').
+ * @returns {Promise<string>} Resolves to 'dark' or 'light'.
+ */
+async function getTheme() {
+  const theme = app.settings.theme
+
+  if (theme === 'dark') return 'dark'
+  if (theme !== 'system') return 'light'
+
+  const prefersDark = isElectron ? await numara.isDark() : window.matchMedia('(prefers-color-scheme: dark)').matches
+
+  return prefersDark ? 'dark' : 'light'
+}
+
+/**
+ * Apply input/output panel widths and styles based on the current answerPosition setting.
+ */
+function applyAnswerPositionLayout() {
+  const pos = app.settings.answerPosition
+  const isBottom = pos === 'bottom'
+  const isLeft = pos === 'left'
+
+  dom.input.style.width = isBottom
+    ? '100%'
+    : isLeft
+      ? `${store.get('inputWidth') ?? DEFAULT_INPUT_WIDTH}%`
+      : `${DEFAULT_INPUT_WIDTH}%`
+  dom.output.style.width = isBottom ? '20px' : ''
+  dom.output.style.minWidth = isBottom ? '20px' : isLeft ? '120px' : ''
+  dom.output.style.textAlign = isLeft ? 'left' : 'right'
+  dom.panelDivider.style.display = isLeft ? 'block' : 'none'
+}
 
 export const settings = {
   /** Default settings. */
-  defaults: {
-    alwaysOnTop: false,
-    syncDirEnabled: false,
-    syncDir: '',
-    answerPosition: 'left',
-    autocomplete: true,
-    closeBrackets: true,
-    contPrevLine: true,
-    copyThouSep: false,
-    currency: true,
-    currencyInterval: '0',
-    dateDay: false,
-    dateFormat: 'system',
-    expLower: '-12',
-    expUpper: '12',
-    fontSize: '1.1rem',
-    fontWeight: '400',
-    inputLocale: false,
-    inputWidth: 60,
-    keywordTips: true,
-    lineErrors: false,
-    lineHeight: '24px',
-    lineNumbers: true,
-    lineWrap: true,
-    truncateAnswers: true,
-    matchBrackets: true,
-    matrixType: 'Matrix',
-    newPageOnStart: false,
-    notation: 'auto',
-    notifyDuration: '5000',
-    notifyLocation: 'bottom-center',
-    numericOutput: 'number',
-    pageListPosition: 'auto',
-    precision: '4',
-    calcTimeout: '10',
-    predictable: false,
-    rulers: false,
-    syntax: true,
-    theme: 'system',
-    thouSep: 'system',
-    showTray: false,
-    openAtLogin: false,
-    escToClose: false
-  },
+  defaults: isMobile ? { ...DEFAULT_SETTINGS, pageListPosition: 'float' } : DEFAULT_SETTINGS,
 
   /** Initialize settings. */
   initialize: async () => {
-    app.settings = store.get('settings')
+    setupSettingsEvents()
 
-    if (app.settings) {
-      if (app.settings.locale !== undefined) {
-        app.settings.thouSep = app.settings.locale
-        delete app.settings.locale
-      } else if (typeof app.settings.thouSep === 'boolean') {
-        app.settings.thouSep = app.settings.thouSep ? 'system' : 'disabled'
-      }
+    app.settings = initStoreObject('settings', settings.defaults)
 
-      observableDiff(app.settings, settings.defaults, (diff) => {
-        if (diff.kind === 'E') return
-
-        applyChange(app.settings, settings.defaults, diff)
-        store.set('settings', app.settings)
-      })
-    } else {
-      app.settings = { ...settings.defaults }
+    if (isMobile && (app.settings.pageListPosition === 'dock' || app.settings.pageListPosition === 'auto')) {
+      app.settings.pageListPosition = 'float'
       store.set('settings', app.settings)
     }
 
-    if (app.settings.currency && (app.settings.currencyInterval !== 'manual' || !store.get('rateDate'))) getRates()
+    dom.els('.settingItem').forEach((item) => {
+      const id = item.getAttribute('id')
+
+      if (id === 'syncDir' || id === 'syncDirEnabled') return
+
+      const span = document.createElement('span')
+
+      span.id = `${id}Mod`
+      span.className = 'settingMod'
+      span.innerHTML = dom.icons.Dot
+      span.addEventListener('click', async () => {
+        app.settings[id] = settings.defaults[id]
+
+        await settings.prep()
+        settings.save()
+        await settings.apply()
+
+        if (id === 'pageListPosition' || id === 'zoomLevel') {
+          setTimeout(() => {
+            modal.center('#dialogSettings', true)
+          }, 250)
+        }
+      })
+
+      if (item.getAttribute('type') === 'checkbox') {
+        item.parentElement.parentElement.prepend(span)
+      } else {
+        item.parentElement.prepend(span)
+      }
+    })
+
+    for (const [id, options] of Object.entries(SETTING_SELECT_OPTIONS)) {
+      const selectOptions =
+        isMobile && id === 'pageListPosition' ? options.filter(([val]) => val !== 'auto' && val !== 'dock') : options
+      populateSelect(dom[id], selectOptions)
+    }
+
+    dom.els('#alwaysOnTopContainer, #showTrayContainer, #escToCloseContainer, #syncTab').forEach((el) => {
+      el.style.display = isElectron ? '' : 'none'
+    })
+
+    if (dom.openAtLoginContainer) {
+      dom.openAtLoginContainer.style.display = isElectron && !isLinux ? '' : 'none'
+    }
+
+    const showTrayLabel = dom.el('#showTrayContainer [data-help="showTray"]')
+    if (showTrayLabel) {
+      showTrayLabel.textContent = isMac ? 'Keep in menu bar' : 'Keep in system tray'
+    }
+
+    Object.keys(app.settings).forEach(checkMods)
+
+    if (app.settings.currency) {
+      if (!store.get('rateDate')) {
+        getRates()
+      } else if (app.settings.currencyInterval !== 'manual') {
+        setTimeout(() => getRates(), 1500)
+      }
+    }
   },
 
   /** Prepare settings dialog items. */
   prep: async () => {
-    const sysLocale = getSystemLocale()
-    const locales = [
-      { system: `System (${sysLocale})` },
-      { period: 'Comma (1,234.56)' },
-      { comma: 'Period (1.234,56)' },
-      { disabled: 'Disabled' }
-    ]
-    const dateFormats = [
-      { system: 'System' },
-      { 'MM/dd/yyyy': 'MM/DD/YYYY' },
-      { 'dd/MM/yyyy': 'DD/MM/YYYY' },
-      { 'yyyy-MM-dd': 'YYYY-MM-DD' }
-    ]
-
-    const answerPositions = [
-      { left: 'Left (with divider)' },
-      { right: 'Right (no divider)' },
-      { bottom: 'Below Expression' }
-    ]
-    const matrixTypes = [{ Matrix: 'Matrix' }, { Array: 'Array' }]
-    const numericOutputs = [{ number: 'Number' }, { BigNumber: 'BigNumber' }, { Fraction: 'Fraction' }]
-    const notations = [
-      { auto: 'Auto' },
-      { engineering: 'Engineering' },
-      { exponential: 'Exponential' },
-      { fixed: 'Fixed' },
-      { spacer: '-' },
-      { bin: 'Binary' },
-      { hex: 'Hexadecimal' },
-      { oct: 'Octal' }
-    ]
-
-    populateSelect(dom.answerPosition, answerPositions)
-    populateSelect(dom.thouSep, locales)
-    populateSelect(dom.dateFormat, dateFormats)
-    populateSelect(dom.numericOutput, numericOutputs)
-    populateSelect(dom.notation, notations, 'spacer')
-    populateSelect(dom.matrixType, matrixTypes)
-
-    dom.precisionLabel.textContent = app.settings.precision
-    dom.calcTimeoutLabel.textContent = app.settings.calcTimeout
-    dom.expLowerLabel.textContent = app.settings.expLower
-    dom.expUpperLabel.textContent = app.settings.expUpper
+    RANGE_KEYS.forEach((key) => {
+      dom[`${key}Label`].textContent = app.settings[key]
+    })
 
     Object.keys(app.settings).forEach((key) => {
       const el = dom.el('#' + key)
@@ -203,6 +361,8 @@ export const settings = {
       if (!el) return
 
       el[el.getAttribute('type') === 'checkbox' ? 'checked' : 'value'] = app.settings[key]
+
+      checkMods(key)
     })
 
     const currentTheme = app.settings.theme
@@ -211,49 +371,7 @@ export const settings = {
       btn.classList.toggle('active', btn.getAttribute('data-theme-value') === currentTheme)
     })
 
-    updateSyncDirPathDisplay(app.settings.syncDir)
-
-    const syncDirSection = dom.el('#syncDirSection')
-
-    if (syncDirSection) {
-      syncDirSection.style.display = app.settings.syncDirEnabled ? 'flex' : 'none'
-    }
-
-    const syncTab = dom.el('#syncTab')
-
-    if (syncTab) {
-      syncTab.style.display = isElectron ? '' : 'none'
-    }
-
-    const alwaysOnTopContainer = dom.el('#alwaysOnTopContainer')
-
-    if (alwaysOnTopContainer) {
-      alwaysOnTopContainer.style.display = isElectron ? '' : 'none'
-    }
-
-    const showTrayContainer = dom.el('#showTrayContainer')
-
-    if (showTrayContainer) {
-      showTrayContainer.style.display = isElectron ? '' : 'none'
-
-      const showTrayLabel = showTrayContainer.querySelector('[data-help="showTray"]')
-
-      if (showTrayLabel) {
-        showTrayLabel.textContent = isMac ? 'Keep in menu bar' : 'Keep in system tray'
-      }
-    }
-
-    const openAtLoginContainer = dom.el('#openAtLoginContainer')
-
-    if (openAtLoginContainer) {
-      openAtLoginContainer.style.display = isElectron ? '' : 'none'
-    }
-
-    const escToCloseContainer = dom.el('#escToCloseContainer')
-
-    if (escToCloseContainer) {
-      escToCloseContainer.style.display = isElectron ? '' : 'none'
-    }
+    updateSyncUiState(app.settings.syncDirEnabled, app.settings.syncDir)
 
     await checkSize()
     checkWarnings()
@@ -261,10 +379,11 @@ export const settings = {
     settings.toggleSubs()
   },
 
-  /** Apply settings. */
-  apply: async () => {
-    clearEvaluationCache()
-
+  /**
+   * Apply active theme to the document and logo.
+   * @returns {Promise<void>}
+   */
+  setTheme: async () => {
     const appTheme = await getTheme()
     const cssColorScheme =
       app.settings.theme === 'light' ? 'light' : app.settings.theme === 'dark' ? 'dark' : 'light dark'
@@ -272,22 +391,14 @@ export const settings = {
     document.documentElement.style.colorScheme = cssColorScheme
 
     dom.numaraLogo.setAttribute('src', 'assets/logo-' + appTheme + '.png')
+  },
 
-    setTimeout(colors.apply, 50)
-
-    const udfuTheme =
-      app.settings.theme === 'system'
-        ? isElectron
-          ? (await numara.isDark())
-            ? 'material-darker'
-            : 'default'
-          : 'default'
-        : app.settings.theme === 'light'
-          ? 'default'
-          : 'material-darker'
-
-    udfInput.setOption('theme', udfuTheme)
-    uduInput.setOption('theme', udfuTheme)
+  /**
+   * Apply settings.
+   * @param {boolean} [shouldCalculate=true] Whether to trigger a recalculation after applying settings.
+   */
+  apply: async (shouldCalculate = true) => {
+    clearEvaluationCache()
 
     if (isElectron) {
       numara.setTheme(app.settings.theme)
@@ -296,13 +407,24 @@ export const settings = {
       numara.setOpenAtLogin(app.settings.openAtLogin)
     }
 
+    await settings.setTheme()
+    if (app.colors) colors.apply()
+    refreshCurrencyState(app.currencies, app.settings.currency)
+
+    const zoomLevel = app.settings.zoomLevel || 'normal'
+    document.documentElement.dataset.zoom = zoomLevel
+
+    const effectiveFontSize = FONT_SIZE_ZOOM_MAP[zoomLevel]?.[app.settings.fontSize] || app.settings.fontSize
+    const effectiveLineHeight = LINE_HEIGHT_ZOOM_MAP[zoomLevel]?.[app.settings.lineHeight] || app.settings.lineHeight
+
     dom.els('.panelFont, .input .CodeMirror').forEach((el) => {
-      el.style.fontSize = app.settings.fontSize
+      el.style.fontSize = effectiveFontSize
       el.style.fontWeight = app.settings.fontWeight
-      el.style.setProperty('line-height', app.settings.lineHeight, 'important')
+      el.style.setProperty('line-height', effectiveLineHeight, 'important')
     })
 
     dom.mainPanel.classList.toggle('showRulers', app.settings.rulers)
+    dom.mainPanel.classList.toggle('truncateAnswers', app.settings.truncateAnswers)
     dom.output.classList.toggle('truncateAnswers', app.settings.truncateAnswers)
 
     if (app.settings.answerPosition !== 'bottom') {
@@ -324,11 +446,14 @@ export const settings = {
     cm.setOption('matchBrackets', app.settings.syntax && app.settings.matchBrackets ? { maxScanLines: 1 } : false)
     cm.setOption('autoCloseBrackets', app.settings.closeBrackets)
 
-    math.config({
-      matrix: app.settings.matrixType,
-      number: app.settings.numericOutput,
-      predictable: app.settings.predictable
-    })
+    for (const editor of getJsEditors()) {
+      editor.setOption('mode', app.settings.syntax ? 'javascript' : 'plain')
+      editor.setOption(
+        'matchBrackets',
+        app.settings.syntax && app.settings.matchBrackets ? { maxScanLines: 10 } : false
+      )
+      editor.setOption('autoCloseBrackets', app.settings.closeBrackets)
+    }
 
     clearInterval(updateInterval)
 
@@ -336,29 +461,16 @@ export const settings = {
 
     if (app.settings.currency && interval > 0) {
       updateInterval = setInterval(getRates, interval)
-
-      store.set('rateInterval', true)
-    } else {
-      store.set('rateInterval', false)
     }
 
     if (app.settings.syncDirEnabled && !app.settings.syncDir) {
       app.settings.syncDirEnabled = false
       store.set('settings', app.settings)
-
-      const syncDirEnabledCheckbox = dom.el('#syncDirEnabled')
-
-      if (syncDirEnabledCheckbox) {
-        syncDirEnabledCheckbox.checked = false
-      }
     }
 
-    const syncDirSection = dom.el('#syncDirSection')
-    if (syncDirSection) {
-      syncDirSection.style.display = app.settings.syncDirEnabled ? 'flex' : 'none'
-    }
+    updateSyncUiState(app.settings.syncDirEnabled, app.settings.syncDir)
 
-    if (isElectron) {
+    if (isElectron && shouldCalculate) {
       if (app.settings.syncDirEnabled && app.settings.syncDir) {
         numara.startWatchingSyncDir(app.settings.syncDir)
       } else {
@@ -367,27 +479,42 @@ export const settings = {
       }
     }
 
-    setupSideBar()
-    calculate()
+    setupPageList(true)
+    cm.refresh()
+    syncOutputHeights()
+
+    if (dom.dialogSettings?.classList.contains('uk-open')) {
+      await checkSize()
+    }
+
+    if (shouldCalculate) {
+      calculate()
+    }
   },
 
   /** Save settings to local storage. */
   save: () => {
+    const prevCurrency = app.settings.currency
+    const prevInterval = app.settings.currencyInterval
+
     Object.keys(app.settings).forEach((key) => {
       const el = dom.el('#' + key)
 
       if (el) {
         app.settings[key] = el.getAttribute('type') === 'checkbox' ? el.checked : el.value
+        checkMods(key)
       }
     })
 
-    if (!dom.currency.checked) {
+    if (!app.settings.currency) {
       store.remove('rateDate')
     }
 
-    dom.currencyWarn.style.display = app.settings.currency ? 'none' : 'inline-flex'
-
-    if (!store.get('rateDate') && app.settings.currency) {
+    if (
+      app.settings.currency &&
+      (!prevCurrency || (prevInterval === 'manual' && app.settings.currencyInterval !== 'manual')) &&
+      !store.get('rateDate')
+    ) {
       getRates()
     }
 
@@ -408,11 +535,12 @@ export const settings = {
 
       if (mod) {
         mod.style.pointerEvents = enabled ? 'auto' : 'none'
-        mod.parentNode.style.opacity = enabled ? '1' : '0.5'
+
+        if (mod.parentNode !== el.parentNode) {
+          mod.style.opacity = enabled ? '1' : '0.5'
+        }
       }
     }
-
-    const isThouSepEnabled = app.settings.thouSep !== 'disabled'
 
     toggle(dom.keywordTips, app.settings.syntax)
     toggle(dom.matchBrackets, app.settings.syntax)
@@ -421,189 +549,21 @@ export const settings = {
 
     toggle(dom.expUpper, isAutoNotation)
     toggle(dom.expLower, isAutoNotation)
-    toggle(dom.inputLocale, isThouSepEnabled)
-    toggle(dom.copyThouSep, isThouSepEnabled)
+    dom.expUpperLabel.style.opacity = isAutoNotation ? '1' : '0.5'
+    dom.expLowerLabel.style.opacity = isAutoNotation ? '1' : '0.5'
 
-    dom.currencyInterval.disabled = !app.settings.currency
-    dom.updateRatesLink.dataset.enabled = app.settings.currency
-  }
-}
+    toggle(dom.copyThouSep, app.settings.thouSep)
 
-dom.defaultSettingsButton.addEventListener('click', () => {
-  confirm('All settings will revert back to defaults.', async () => {
-    const keepSync = dom.el('#confirmKeepSync')?.checked
+    const isCurrency = app.settings.currency
 
-    const currentSyncDir = app.settings.syncDir
-    const currentSyncDirEnabled = app.settings.syncDirEnabled
+    dom.currencyInterval.disabled = !isCurrency
+    dom.currencyInterval.style.opacity = isCurrency ? '1' : '0.5'
+    dom.updateRatesLink.dataset.enabled = isCurrency
 
-    app.settings = { ...settings.defaults }
-
-    if (keepSync) {
-      app.settings.syncDir = currentSyncDir
-      app.settings.syncDirEnabled = currentSyncDirEnabled
-    }
-
-    await settings.prep()
-    await settings.apply()
-    settings.save()
-
-    setTimeout(() => {
-      modal.center('#dialogSettings')
-    }, 250)
-  })
-
-  const syncContainer = dom.el('#confirmKeepSyncContainer')
-  const syncCheckbox = dom.el('#confirmKeepSync')
-
-  if (app.settings.syncDirEnabled) {
-    if (syncContainer) {
-      syncContainer.style.display = 'block'
-    }
-
-    if (syncCheckbox) {
-      syncCheckbox.checked = true
+    const currencyIntervalMod = dom.el('#currencyIntervalMod')
+    if (currencyIntervalMod) {
+      currencyIntervalMod.style.pointerEvents = isCurrency ? 'auto' : 'none'
+      currencyIntervalMod.style.opacity = isCurrency ? '1' : '0.5'
     }
   }
-})
-
-dom.dialogSettingsReset.addEventListener('click', () => {
-  confirm('All user settings and data will be lost.', () => {
-    if (isElectron) {
-      numara.resetApp()
-    } else {
-      localStorage.clear()
-      location.reload()
-    }
-  })
-})
-
-dom.bigNumWarn.addEventListener('click', () => {
-  showError(
-    'Caution: BigNumber Limitations',
-    `Using the BigNumber may break function plotting and is not compatible with some math functions. 
-      It may also cause unexpected behavior and affect overall performance.<br><br>
-      <a target="_blank" rel="noopener noreferrer" href="https://mathjs.org/docs/datatypes/bignumbers.html">Read more on BigNumbers</a>`
-  )
-})
-
-dom.localeWarn.addEventListener('click', () => {
-  showError(
-    'Caution: Enable locale on user input',
-    `This will allow inputs to contain thousands and decimal separators, per user's selected locale, which will be sanitized for the calculations. Since comma (,) is the default argument seperator, with this setting enabled, you must use semicolon (;) as argument separator in all applicable functions. Ex. sum(1;3) // 4 <br><br>Unexpected results may occur so use with caution.`
-  )
-})
-
-dom.currencyWarn.addEventListener('click', () => {
-  showError('App restart needed', `Currencies used in existing calculations will be removed after app restart.`)
-})
-
-dom.precision.addEventListener('input', () => {
-  dom.precisionLabel.innerHTML = dom.precision.value
-})
-
-dom.calcTimeout.addEventListener('input', () => {
-  dom.calcTimeoutLabel.innerHTML = dom.calcTimeout.value
-})
-
-dom.expLower.addEventListener('input', () => {
-  dom.expLowerLabel.innerHTML = dom.expLower.value
-})
-
-dom.expUpper.addEventListener('input', () => {
-  dom.expUpperLabel.innerHTML = dom.expUpper.value
-})
-
-dom.updateRatesLink.addEventListener('click', getRates)
-
-dom.els('.theme-pill-button').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const val = btn.getAttribute('data-theme-value')
-    const themeInput = dom.el('#theme')
-
-    if (themeInput && themeInput.value !== val) {
-      themeInput.value = val
-      themeInput.dispatchEvent(new Event('change'))
-
-      dom.els('.theme-pill-button').forEach((b) => {
-        b.classList.toggle('active', b.getAttribute('data-theme-value') === val)
-      })
-    }
-  })
-})
-
-if (isElectron) {
-  const selectSyncDirButton = dom.el('#selectSyncDirButton')
-
-  if (selectSyncDirButton) {
-    selectSyncDirButton.addEventListener('click', async (e) => {
-      e.preventDefault()
-      const path = await numara.selectSyncDirectory()
-
-      if (path) {
-        const syncDirInput = dom.el('#syncDir')
-
-        if (syncDirInput) {
-          syncDirInput.value = path
-          syncDirInput.dispatchEvent(new Event('change'))
-        }
-
-        updateSyncDirPathDisplay(path)
-      }
-    })
-
-    selectSyncDirButton.addEventListener('contextmenu', (e) => {
-      e.preventDefault()
-      if (app.settings.syncDir) {
-        numara.syncDirContextMenu(app.settings.syncDir)
-      }
-    })
-  }
-}
-
-dom.els('.settingItem').forEach((el) => {
-  el.addEventListener('change', async () => {
-    const id = el.getAttribute('id')
-
-    if (id === 'syncDirEnabled' && el.checked && !dom.el('#syncDir').value) {
-      const path = await numara.selectSyncDirectory()
-
-      if (path) {
-        dom.el('#syncDir').value = path
-        updateSyncDirPathDisplay(path)
-      } else {
-        el.checked = false
-        showError('Sync Folder Required', 'A folder must be chosen to enable directory sync.')
-      }
-    }
-
-    settings.save()
-    await settings.apply()
-
-    if (id === 'syncDirEnabled' || id === 'syncDir') {
-      if (app.settings.syncDirEnabled && app.settings.syncDir) {
-        triggerFolderSync().catch(console.error)
-      } else {
-        clearSyncCache()
-      }
-    }
-
-    if (id === 'pageListPosition') {
-      setTimeout(() => {
-        modal.center('#dialogSettings')
-      }, 250)
-    }
-  })
-})
-
-if (isElectron) {
-  dom.resetSizeButton.addEventListener('click', () => {
-    const sidebarWidth = app.sidebarDocked ? (store.get('sideBarWidth') ?? 240) : 0
-
-    numara.resetSize(560, 480, sidebarWidth)
-
-    setTimeout(() => {
-      modal.show('#dialogSettings')
-      modal.center('#dialogSettings')
-    }, 250)
-  })
 }

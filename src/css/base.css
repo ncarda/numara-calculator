@@ -1,0 +1,295 @@
+/* Base reset & elements */
+
+:root {
+  --zoom-step: 0px;
+  --base-font-size: calc(13px + var(--zoom-step));
+  --range-thumb-size: calc(15px + var(--zoom-step));
+  --range-thumb-offset: calc(var(--range-thumb-size) / -2);
+  --switch-width: calc(30px + 2 * var(--zoom-step));
+  --switch-height: calc(17px + var(--zoom-step));
+  --switch-knob: calc(var(--switch-height) - 4px);
+  --switch-line-height: calc(var(--switch-height) + 1px);
+  --scroll-top-bottom: calc(34px + var(--zoom-step));
+  --icon-xs: calc(14px + var(--zoom-step));
+  --icon-sm: calc(15px + var(--zoom-step));
+  --icon-md: calc(16px + var(--zoom-step));
+  --icon-lg: calc(17px + var(--zoom-step));
+  --icon-xl: calc(19px + var(--zoom-step));
+  --dot-size: 5px;
+  --dot-bottom: 13px;
+  --win-header-height: 38px;
+  --mac-header-height: calc(42px + 2 * var(--zoom-step));
+  --main-panel-top: calc(53px + 3 * var(--zoom-step));
+  --main-panel-bottom: calc(44px + 4 * var(--zoom-step));
+  --answer-height: calc(28px + var(--zoom-step));
+  --actions-height: calc(var(--answer-height) - 2px);
+  --action-padding: 4px;
+  --actions-side-min-width: calc(52px + 2 * var(--zoom-step));
+  --menu-item-padding: calc(var(--action-padding) + 1px) calc(11px + var(--zoom-step));
+  --pagelist-width: calc(265px + 15 * var(--zoom-step));
+  --pagelist-float-bottom: calc(40px + 4 * var(--zoom-step));
+  --pagelist-float-min-height: calc(
+    2px + var(--pagelist-header-height) + 4 *
+      (round(1.5 * var(--base-font-size), 1px) + 4 * var(--pagelist-item-pad) + 1px)
+  );
+  --pagelist-float-max-height: calc(450px + 30 * var(--zoom-step));
+  --pagelist-float-vh-offset: calc(91px + 5 * var(--zoom-step));
+  --pagelist-header-height: calc(42px + 2 * var(--zoom-step));
+  --pagelist-footer-height: calc(49px + 2 * var(--zoom-step));
+  --pagelist-item-pad: calc(var(--action-padding) + 1px);
+  --pagelist-rename-height: calc(30px + 2 * var(--zoom-step));
+  --pagetab-padding: calc(var(--action-padding) - 2px) calc(9px + var(--zoom-step));
+  --pagetab-max-width: calc(150px + 10 * var(--zoom-step));
+  --pagetab-rename-width: calc(120px + 10 * var(--zoom-step));
+  --select-height: calc(22px + 2 * var(--zoom-step));
+  --select-line-height: calc(var(--select-height) - 1px);
+  --modal-small: calc(300px + 20 * var(--zoom-step));
+  --modal-medium: calc(375px + 25 * var(--zoom-step));
+  --modal-settings: calc(450px + 30 * var(--zoom-step));
+  --modal-udfu: calc(580px + 40 * var(--zoom-step));
+  --setting-item-width: calc(162px + 12 * var(--zoom-step));
+  --currency-interval-width: calc(135px + 10 * var(--zoom-step));
+  --theme-pill-width: calc(125px + 10 * var(--zoom-step));
+  --color-input-width: calc(85px + 5 * var(--zoom-step));
+  --domain-parent-width: calc(270px + 20 * var(--zoom-step));
+  --domain-textbox-width: calc(55px + 5 * var(--zoom-step));
+  --udfu-control-height: calc(28px + 2 * var(--zoom-step));
+  --udfu-item-min-height: calc(26px + 2 * var(--zoom-step));
+  --search-panel-width: calc(430px + 30 * var(--zoom-step));
+  --search-control-height: calc(30px + 2 * var(--zoom-step));
+  --search-open-pad: calc(50px + 4 * var(--zoom-step));
+  --search-replace-open-pad: calc(89px + 7 * var(--zoom-step));
+  --foldgutter-width: calc(13px + var(--zoom-step));
+  --clr-picker-width: calc(172px + 12 * var(--zoom-step));
+  --clr-control-height: calc(var(--answer-height) - 2px);
+}
+
+html[data-zoom='smaller'] {
+  --zoom-step: -1px;
+}
+
+html[data-zoom='larger'] {
+  --zoom-step: 1px;
+  --scroll-top-bottom: 36px;
+  --dot-size: 6px;
+  --dot-bottom: 14px;
+  --answer-height: 30px;
+  --action-padding: 5px;
+  --actions-side-min-width: 56px;
+  --pagelist-footer-height: 52px;
+  --setting-item-width: 175px;
+  --clr-picker-width: 185px;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+  margin: 0;
+  outline: none;
+  border: none;
+  background: none;
+  padding: 0;
+  resize: none;
+  user-select: none;
+}
+
+html,
+body {
+  accent-color: #1e87f0;
+  background-color: light-dark(#ffffff, #1f1f1f);
+  height: 100%;
+  color: light-dark(#444444, #ffffff);
+  font-size: var(--base-font-size);
+  line-height: round(1.5em, 1px);
+  font-family: 'Google Sans', sans-serif;
+}
+
+::selection {
+  background-color: light-dark(#c9e0f7, #193552);
+  color: currentColor;
+}
+
+/* Scrollbars */
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background-color: light-dark(#eaeaea, #333333);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: light-dark(#dadada, #444444);
+}
+
+::-webkit-scrollbar,
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background-color: transparent;
+}
+
+/* Typography & form elements */
+
+h2 {
+  margin: 0 0 15px 0;
+  font-family: inherit;
+}
+
+button,
+input,
+select,
+textarea {
+  font-size: inherit;
+  font-family: inherit;
+}
+
+input[type='range']::-webkit-slider-runnable-track {
+  margin-top: 2px;
+  border: none;
+  border-radius: 3px;
+  background-color: #999999;
+  width: 300px;
+  height: 1px;
+}
+
+input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  margin-top: var(--range-thumb-offset);
+  border: none;
+  border-radius: 50%;
+  background-color: #1e87f0;
+  width: var(--range-thumb-size);
+  height: var(--range-thumb-size);
+}
+
+pre {
+  font: inherit !important;
+}
+
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  tab-size: 2;
+}
+
+text {
+  fill: light-dark(#444444, #e6e6e6);
+  font-size: 0.9rem;
+}
+
+:not(pre) > code {
+  background: light-dark(#ffffff, #222222);
+}
+
+/* Toggle controls */
+
+.switch {
+  display: inline-block;
+  position: relative;
+  vertical-align: middle;
+  width: var(--switch-width);
+  height: var(--switch-height);
+}
+
+.switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.switchText {
+  display: inline-block;
+  vertical-align: text-bottom;
+  margin: 0 12px 0 2px;
+  line-height: var(--switch-line-height);
+}
+
+.subSwitchIcon {
+  margin: -5px 5px 0 0;
+  width: var(--icon-sm);
+  color: light-dark(#999999, #bbbbbb);
+}
+
+.slider {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  transition: 0.2s;
+  cursor: pointer;
+  background-color: #cccccc;
+}
+
+.slider:before {
+  position: absolute;
+  bottom: 2px;
+  left: 2px;
+  transition: 0.2s;
+  background-color: light-dark(#ffffff, #222222);
+  width: var(--switch-knob);
+  height: var(--switch-knob);
+  content: '';
+}
+
+.slider.round {
+  border-radius: var(--switch-height);
+}
+
+.slider.round:before {
+  border-radius: 50%;
+}
+
+input:checked + .slider {
+  background-color: #1e87f0;
+}
+
+input:checked + .slider:before {
+  transform: translateX(var(--switch-knob));
+}
+
+/* Misc helpers & animations */
+
+.scrollTop {
+  display: none;
+  position: fixed;
+  right: max(5px, calc(env(safe-area-inset-right, 8px) - 3px));
+  bottom: var(--scroll-top-bottom);
+  cursor: pointer;
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+  color: light-dark(#607d8b, #90b4dc);
+}
+
+.scrollTop:hover {
+  color: light-dark(#005cc5, #2196f3);
+}
+
+.scrollTop svg {
+  display: block;
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+  pointer-events: none;
+}
+
+.tooltipCode {
+  margin: 6px 0 3px 0;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pageCreatedFlash {
+  25% {
+    background-color: light-dark(#dceefb, #1f3a54);
+    color: light-dark(#005cc5, #64b5f6);
+  }
+}
